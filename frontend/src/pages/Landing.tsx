@@ -274,7 +274,7 @@ export const Landing: React.FC = () => {
                 <span className="text-[#B7A8FF]">import</span> OpenAI{'\n\n'}
                 client = OpenAI({'\n'}
                 {'    '}api_key=<span className="text-[#FF9BEB]">"sk-relay-your-key"</span>,{'\n'}
-                {'    '}base_url=<span className="text-[#FF9BEB]">"https://api.relay.dev/v1"</span>{'\n'}
+                {'    '}base_url=<span className="text-[#FF9BEB]">"https://api.relayapi.site/v1"</span>{'\n'}
                 ){'\n\n'}
                 reply = client.chat.completions.create({'\n'}
                 {'    '}model=<span className="text-[#FF9BEB]">"auto"</span>,{'\n'}

@@ -13,6 +13,7 @@ from sqlalchemy.orm import selectinload
 from app.models.provider_credential import ProviderCredential
 from app.models.provider_model import ProviderModel
 from app.services.routing.context import RoutingContext
+from app.services.routing.free_models import is_free_model_allowed
 from app.services.routing.policies import is_modality_compatible
 
 
@@ -307,6 +308,13 @@ class CandidateDiscoveryService:
 
             # Maximum Cost Constraint
             if policy.maximum_cost_per_request is not None:
+                if policy.maximum_cost_per_request == 0:
+                    if not is_free_model_allowed(pm.provider, pm.provider_model_id):
+                        reasons.append("Model is not on the free-only allowlist.")
+                    if any(price is not None and price != 0 for price in (
+                        pm.input_price_per_million, pm.output_price_per_million
+                    )):
+                        reasons.append("Free-only policy excludes models reporting nonzero token prices.")
                 if (
                     pm.input_price_per_million is not None
                     and pm.output_price_per_million is not None

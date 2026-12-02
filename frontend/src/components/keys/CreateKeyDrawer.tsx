@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { SlideDrawer, Button } from '@/components/ui';
-import { ModelAccessSelector } from '@/components/routing/ModelAccessSelector';
-import { ModelAccessType, VirtualAPIKey } from '@/types';
+import { VirtualAPIKey } from '@/types';
 import { api } from '@/api/client';
 import { useToast } from '@/context/ToastContext';
 
@@ -19,10 +18,6 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
   const { showToast } = useToast();
 
   const [name, setName] = useState('');
-  const [strategy, setStrategy] = useState('Balanced');
-  const [modelAccess, setModelAccess] = useState<ModelAccessType>('All models');
-  const [dailyLimit, setDailyLimit] = useState('50,000');
-  const [expiration, setExpiration] = useState('Never');
   const [isCreating, setIsCreating] = useState(false);
 
   // One-time key reveal state
@@ -30,10 +25,6 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
 
   const handleReset = () => {
     setName('');
-    setStrategy('Balanced');
-    setModelAccess('All models');
-    setDailyLimit('50,000');
-    setExpiration('Never');
     setRevealedKey(null);
     setIsCreating(false);
   };
@@ -43,77 +34,39 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
     onClose();
   };
 
-  const generateLocalKey = () => {
-    const randomBytes = Array.from(crypto.getRandomValues(new Uint8Array(18)), (x) =>
-      x.toString(16).padStart(2, '0')
-    ).join('');
-    return `sk-relay-${randomBytes}`;
-  };
-
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
 
     setIsCreating(true);
-    const numericLimit = parseInt(dailyLimit.replace(/[^0-9]/g, ''), 10) || 50000;
 
     try {
       // Call backend API
       const res = await api.keys.create({
         name: name.trim(),
-        model_access: modelAccess,
-        daily_limit: numericLimit,
-        routing_strategy: strategy.toLowerCase(),
       });
 
-      const fullKey = res?.key || generateLocalKey();
+      if (!res?.id || !res?.key) throw new Error('Invalid key creation response');
+      const fullKey = res.key;
       setRevealedKey(fullKey);
 
       const newKeyObj: VirtualAPIKey = {
-        id: res?.id || `key-${Date.now()}`,
+        id: res.id,
         name: name.trim(),
         keyPrefix: `${fullKey.slice(0, 15)}…${fullKey.slice(-4)}`,
-        strategy,
-        modelAccess,
-        dailyLimit: numericLimit,
+        strategy: 'Balanced',
+        modelAccess: 'All models',
+        dailyLimit: 0,
         dailyUsagePercent: 0,
-        expiresAt: expiration,
-        weights:
-          strategy === 'Quality first'
-            ? { q: 1, s: 0.2, a: 0.5 }
-            : strategy === 'Speed first'
-            ? { q: 0.2, s: 1, a: 0.5 }
-            : { q: 0.5, s: 0.5, a: 0.5 },
+        expiresAt: 'Never',
+        weights: { q: 0.5, s: 0.5, a: 0.5 },
         isActive: true,
       };
 
       onKeyCreated?.(newKeyObj);
       showToast('Key created');
     } catch {
-      // Graceful fallback for offline demo/testing
-      const fallbackKey = generateLocalKey();
-      setRevealedKey(fallbackKey);
-
-      const newKeyObj: VirtualAPIKey = {
-        id: `key-${Date.now()}`,
-        name: name.trim(),
-        keyPrefix: `${fallbackKey.slice(0, 15)}…${fallbackKey.slice(-4)}`,
-        strategy,
-        modelAccess,
-        dailyLimit: numericLimit,
-        dailyUsagePercent: 0,
-        expiresAt: expiration,
-        weights:
-          strategy === 'Quality first'
-            ? { q: 1, s: 0.2, a: 0.5 }
-            : strategy === 'Speed first'
-            ? { q: 0.2, s: 1, a: 0.5 }
-            : { q: 0.5, s: 0.5, a: 0.5 },
-        isActive: true,
-      };
-
-      onKeyCreated?.(newKeyObj);
-      showToast('Key created');
+      showToast('Could not create key. Please try again.');
     } finally {
       setIsCreating(false);
     }
@@ -134,7 +87,7 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
       subtitle={
         revealedKey
           ? 'Save this key now. You will not be able to view it again.'
-          : 'Create a dedicated virtual key with custom routing and daily limits.'
+          : 'Create a virtual key. Configure its routing after creation.'
       }
     >
       {!revealedKey ? (
@@ -149,46 +102,6 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
               required
               className="w-full px-[14px] py-[11px] rounded-input border border-line bg-white text-ink text-sm focus:border-violet focus:outline-none transition-colors"
             />
-          </div>
-
-          <div>
-            <label className="block text-[13px] text-mute mb-[6px]">Routing strategy</label>
-            <select
-              value={strategy}
-              onChange={(e) => setStrategy(e.target.value)}
-              className="w-full px-[14px] py-[11px] rounded-input border border-line bg-white text-ink text-sm focus:border-violet focus:outline-none transition-colors"
-            >
-              <option value="Balanced">Balanced</option>
-              <option value="Quality first">Quality first</option>
-              <option value="Speed first">Speed first</option>
-              <option value="Custom">Custom</option>
-            </select>
-          </div>
-
-          {/* Model Access 2-Column Radio Grid */}
-          <ModelAccessSelector value={modelAccess} onChange={setModelAccess} />
-
-          <div>
-            <label className="block text-[13px] text-mute mb-[6px]">Daily request limit</label>
-            <input
-              type="text"
-              value={dailyLimit}
-              onChange={(e) => setDailyLimit(e.target.value)}
-              className="w-full px-[14px] py-[11px] rounded-input border border-line bg-white text-ink text-sm focus:border-violet focus:outline-none transition-colors"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[13px] text-mute mb-[6px]">Expires</label>
-            <select
-              value={expiration}
-              onChange={(e) => setExpiration(e.target.value)}
-              className="w-full px-[14px] py-[11px] rounded-input border border-line bg-white text-ink text-sm focus:border-violet focus:outline-none transition-colors"
-            >
-              <option value="Never">Never</option>
-              <option value="In 30 days">In 30 days</option>
-              <option value="In 90 days">In 90 days</option>
-            </select>
           </div>
 
           <div className="pt-3">

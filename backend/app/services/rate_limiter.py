@@ -11,7 +11,7 @@ from sqlalchemy import case, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.gateway_errors import openai_rate_limit_error
+from app.core.gateway_errors import openai_provider_error, openai_rate_limit_error
 from app.db.session import redis_manager
 from app.models.rate_limit import RateLimitBucket
 
@@ -59,7 +59,8 @@ return {count, ttl}
         if limit <= 0:
             raise ValueError("Rate limit must be greater than zero.")
 
-        if time.monotonic() >= self._redis_retry_at:
+        redis_required = settings.RATE_LIMIT_REDIS_REQUIRED
+        if redis_required or time.monotonic() >= self._redis_retry_at:
             try:
                 await self._check_redis_rate_limit(key_id=key_id, limit=limit)
                 return
@@ -67,13 +68,18 @@ return {count, ttl}
                 self._redis_retry_at = time.monotonic() + 10.0
                 if not self._redis_unavailable_logged:
                     logger.warning(
-                        "Redis rate limiter unavailable; using PostgreSQL fallback: %s",
+                        "Redis rate limiter unavailable%s: %s",
+                        "; rejecting requests because it is required"
+                        if redis_required
+                        else "; using PostgreSQL fallback",
                         exc,
                     )
                     self._redis_unavailable_logged = True
-                if settings.RATE_LIMIT_REDIS_REQUIRED:
-                    raise RuntimeError(
-                        "Redis is required for rate limiting but is unavailable."
+                if redis_required:
+                    raise openai_provider_error(
+                        message="Rate limiting service is temporarily unavailable.",
+                        status_code=503,
+                        code="rate_limit_backend_unavailable",
                     ) from exc
 
         await self._check_database_rate_limit(db=db, key_id=key_id, limit=limit)

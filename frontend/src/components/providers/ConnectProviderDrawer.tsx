@@ -56,13 +56,12 @@ export const ConnectProviderDrawer: React.FC<ConnectProviderDrawerProps> = ({
       const cred = await api.providers.connect(provider, apiKey.trim());
 
       // 2. Discover models for this credential
-      let count = provider === 'groq' ? 9 : provider === 'google' || provider === 'gemini' ? 14 : 31;
+      let count: number | undefined;
       try {
         const syncRes = await api.providers.syncModels(cred.id);
-        const syncCount = (syncRes?.models_added || 0) + (syncRes?.models_updated || 0);
-        if (syncCount > 0) count = syncCount;
+        if (syncRes?.status === 'completed') count = syncRes.total_discovered;
       } catch {
-        // Continue cleanly
+        // The credential was saved, but discovery can be retried from Models.
       }
 
       setConnectedResult({ success: true, modelCount: count });
@@ -144,7 +143,7 @@ export const ConnectProviderDrawer: React.FC<ConnectProviderDrawerProps> = ({
       ) : (
         <div className="space-y-4 mt-4 animate-in">
           <div className="p-[14px] px-4 rounded-[14px] bg-[rgba(91,61,255,0.08)] text-[13.5px] text-ink leading-relaxed">
-            <b>Connected.</b> Relay found {connectedResult.modelCount} models across this account.
+            <b>Connected.</b> {connectedResult.modelCount == null ? 'Model sync did not complete; retry from Models.' : `Relay found ${connectedResult.modelCount} models across this account.`}
           </div>
           <Button variant="dark" onClick={handleClose} className="w-full mt-4">
             Done

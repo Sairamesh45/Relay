@@ -236,3 +236,37 @@ async def test_capability_and_whitelist_hard_filters(
     # pm_no_tools must be filtered out because request requires tools
     assert len(res.eligible) == 1
     assert res.eligible[0].provider_model_id == "tools-model"
+
+
+@pytest.mark.asyncio
+async def test_free_only_allows_listed_unknown_prices_but_rejects_other_models(db_session: AsyncSession) -> None:
+    user = User(id=uuid.uuid4(), email=f"free_{uuid.uuid4().hex}@example.com")
+    db_session.add(user)
+    await db_session.flush()
+    cred = ProviderCredential(
+        id=uuid.uuid4(), user_id=user.id, provider="groq",
+        encrypted_api_key=encrypt_api_key("free-test"), key_version=1,
+        credential_fingerprint=generate_credential_fingerprint("free-test"), status="active",
+    )
+    model = UnifiedModel(canonical_id=f"test/free-{uuid.uuid4().hex}")
+    db_session.add_all([cred, model])
+    await db_session.flush()
+    for name, input_price, output_price in [
+        ("openai/gpt-oss-20b", None, None),
+        ("openai/gpt-oss-120b", Decimal("0"), Decimal("1")),
+        ("unlisted", Decimal("0"), Decimal("0")),
+    ]:
+        db_session.add(ProviderModel(
+            unified_model_id=model.id, credential_id=cred.id, provider="groq",
+            provider_model_id=name, availability_status="available",
+            input_price_per_million=input_price, output_price_per_million=output_price,
+        ))
+    await db_session.flush()
+    key, _ = await VirtualKeyService().create_key(db_session, user, "Free key")
+    key.routing_policy.maximum_cost_per_request = Decimal("0")
+    request = ChatCompletionRequest(model="auto", messages=[ChatMessage(role="user", content="Hi")])
+    result = await CandidateDiscoveryService().discover_candidates(
+        db_session, RoutingContext.from_request(user, key, key.routing_policy, request)
+    )
+    assert [candidate.provider_model_id for candidate in result.eligible] == ["openai/gpt-oss-20b"]
+    assert len(result.excluded) == 2

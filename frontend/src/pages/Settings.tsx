@@ -114,7 +114,7 @@ export const Settings: React.FC<SettingsProps> = ({ initialAuditLogs }) => {
               Gateway Defaults
             </h2>
             <p className="text-[13px] text-mute mb-4">
-              Fallback limits applied across newly provisioned virtual keys.
+              These settings are not available for editing yet.
             </p>
 
             <div className="space-y-4">
@@ -127,6 +127,7 @@ export const Settings: React.FC<SettingsProps> = ({ initialAuditLogs }) => {
                 </label>
                 <select
                   id="rate-limit-select"
+                  disabled
                   value={rpmLimit}
                   onChange={(e) => setRpmLimit(e.target.value)}
                   className="w-full px-3.5 py-2.5 rounded-[12px] bg-white border border-line text-ink text-[14px] outline-none focus:border-violet"
@@ -155,6 +156,7 @@ export const Settings: React.FC<SettingsProps> = ({ initialAuditLogs }) => {
                 </label>
                 <select
                   id="routing-strategy-select"
+                  disabled
                   value={defaultStrategy}
                   onChange={(e) => setDefaultStrategy(e.target.value)}
                   className="w-full px-3.5 py-2.5 rounded-[12px] bg-white border border-line text-ink text-[14px] outline-none focus:border-violet"
@@ -196,10 +198,10 @@ export const Settings: React.FC<SettingsProps> = ({ initialAuditLogs }) => {
               </div>
               <Button
                 variant="pink"
-                onClick={() => setShowDeleteModal(true)}
+                disabled
                 className="hover:bg-pink/10"
               >
-                Delete my data
+                Data deletion unavailable
               </Button>
             </div>
           </div>

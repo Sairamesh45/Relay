@@ -124,7 +124,7 @@ export const Models: React.FC<ModelsProps> = ({ initialModels }) => {
       showToast('Models synchronized');
       await fetchModels();
     } catch {
-      showToast('Models synchronized');
+      showToast('Could not synchronize models');
     } finally {
       setIsSyncing(false);
     }

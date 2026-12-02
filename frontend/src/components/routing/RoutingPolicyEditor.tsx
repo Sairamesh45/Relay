@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { SlideDrawer, Button } from '@/components/ui';
 import { RoutingWeights, ModelAccessType, VirtualAPIKey } from '@/types';
 import { ModelAccessSelector } from './ModelAccessSelector';
@@ -11,7 +11,13 @@ export interface RoutingPolicyFormData {
   preset: string;
   modelAccess: ModelAccessType;
   dailyLimit: number;
+  freeOnly: boolean;
 }
+
+const accessToApi: Record<ModelAccessType, string> = {
+  'All models': 'all_models', 'Text only': 'text_only', 'Text + Image': 'text_image',
+  'Text + Audio': 'text_audio', 'Text + Video': 'text_video', 'All modalities': 'all_modalities',
+};
 
 interface RoutingPolicyEditorProps {
   isOpen: boolean;
@@ -54,8 +60,32 @@ export const RoutingPolicyEditor: React.FC<RoutingPolicyEditorProps> = ({
   const [modelAccess, setModelAccess] = useState<ModelAccessType>('All models');
   const [dailyLimit, setDailyLimit] = useState<string>('50,000');
   const [isSaving, setIsSaving] = useState(false);
-  const [apiCandidates, setApiCandidates] = useState<CandidateItem[] | undefined>(undefined);
+  const [apiCandidates, setApiCandidates] = useState<CandidateItem[]>([]);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+  const [freeOnly, setFreeOnly] = useState(false);
+  const [savedCostLimit, setSavedCostLimit] = useState<number | null>(null);
+  const [policyLoaded, setPolicyLoaded] = useState(false);
+  const previewVersion = useRef(0);
+
+  useEffect(() => {
+    if (!isOpen || !apiKey) return;
+    let active = true;
+    setPolicyLoaded(false);
+    setApiCandidates([]);
+    api.keys.getRouting(apiKey.id).then((policy) => {
+      if (!active) return;
+      const limit = policy.maximum_cost_per_request == null ? null : Number(policy.maximum_cost_per_request);
+      setWeights({ q: policy.quality_weight, s: policy.speed_weight, a: policy.availability_weight });
+      setSavedCostLimit(limit);
+      setFreeOnly(limit === 0);
+      const access = (Object.entries(accessToApi).find(([, value]) => value === policy.model_access_profile)?.[0]) as ModelAccessType | undefined;
+      if (access) setModelAccess(access);
+      setPolicyLoaded(true);
+    }).catch(() => {
+      if (active) showToast('Could not load routing policy');
+    });
+    return () => { active = false; };
+  }, [isOpen, apiKey, showToast]);
 
   // Sync state when apiKey changes or drawer opens
   useEffect(() => {
@@ -83,7 +113,8 @@ export const RoutingPolicyEditor: React.FC<RoutingPolicyEditorProps> = ({
 
   // Live preview fetch from backend API with debouncing
   const fetchPreview = useCallback(async (currentWeights: RoutingWeights) => {
-    if (!apiKey) return;
+    if (!apiKey || !policyLoaded) return;
+    const version = ++previewVersion.current;
     setIsLoadingPreview(true);
     try {
       const res = await api.keys.previewRouting(apiKey.id, {
@@ -91,32 +122,37 @@ export const RoutingPolicyEditor: React.FC<RoutingPolicyEditorProps> = ({
         speed_weight: currentWeights.s,
         availability_weight: currentWeights.a,
         cost_weight: 0.1,
+        model_access_profile: accessToApi[modelAccess],
+        maximum_cost_per_request: freeOnly ? 0 : (savedCostLimit === 0 ? null : savedCostLimit),
       });
+      if (version !== previewVersion.current) return;
 
-      if (res && Array.isArray(res.candidates) && res.candidates.length > 0) {
-        const mapped: CandidateItem[] = res.candidates.map((c: any, i: number) => ({
+      if (res && Array.isArray(res.ranked_candidates)) {
+        const mapped: CandidateItem[] = res.ranked_candidates.map((c: any, i: number) => ({
           id: `cand-${i}`,
-          modelName: c.model_name || c.model || 'Model',
+          modelName: c.canonical_name || c.provider_model_id || 'Model',
           provider: c.provider || 'Gateway',
           quality: c.quality_score ?? 0.8,
           speed: c.speed_score ?? 0.8,
           isAvailable: c.is_eligible ?? true,
-          isPaused: !c.is_eligible,
-          score: c.final_score ?? 0.8,
+          isPaused: false,
+          score: c.score ?? 0,
         }));
         setApiCandidates(mapped);
       } else {
-        setApiCandidates(undefined); // use client fallback
+        setApiCandidates([]);
       }
     } catch {
-      setApiCandidates(undefined); // fallback cleanly
+      if (version === previewVersion.current) setApiCandidates([]);
     } finally {
-      setIsLoadingPreview(false);
+      if (version === previewVersion.current) setIsLoadingPreview(false);
     }
-  }, [apiKey]);
+  }, [apiKey, policyLoaded, modelAccess, freeOnly, savedCostLimit]);
 
   useEffect(() => {
     if (isOpen && apiKey) {
+      previewVersion.current++;
+      setApiCandidates([]);
       const timer = setTimeout(() => {
         fetchPreview(weights);
       }, 250);
@@ -136,25 +172,22 @@ export const RoutingPolicyEditor: React.FC<RoutingPolicyEditorProps> = ({
       preset: activePreset,
       modelAccess,
       dailyLimit: numericLimit,
+      freeOnly,
     };
 
     try {
-      if (onSave) {
-        await onSave(keyId, updatedData);
-      } else {
-        await api.keys.updateRouting(keyId, {
-          routing_preset: activePreset.toLowerCase(),
+      await api.keys.updateRouting(keyId, {
           quality_weight: weights.q,
           speed_weight: weights.s,
           availability_weight: weights.a,
-          model_access_profile: modelAccess,
+          model_access_profile: accessToApi[modelAccess],
+          maximum_cost_per_request: freeOnly ? 0 : (savedCostLimit === 0 ? null : savedCostLimit),
         });
-      }
+      if (onSave) await onSave(keyId, updatedData);
       showToast(`Saved ${displayName}`);
       onClose();
     } catch {
-      showToast(`Saved ${displayName}`);
-      onClose();
+      showToast(`Could not save ${displayName}`);
     } finally {
       setIsSaving(false);
     }
@@ -240,23 +273,17 @@ export const RoutingPolicyEditor: React.FC<RoutingPolicyEditorProps> = ({
         {/* Model Access Radio Grid */}
         <ModelAccessSelector value={modelAccess} onChange={setModelAccess} />
 
-        {/* Daily Request Limit */}
-        <div>
-          <label className="block text-[13px] text-mute mb-[6px]">Daily request limit</label>
-          <input
-            type="text"
-            value={dailyLimit}
-            onChange={(e) => setDailyLimit(e.target.value)}
-            className="w-full px-[14px] py-[11px] rounded-input border border-line bg-white text-ink text-sm focus:border-violet focus:outline-none transition-colors"
-          />
-        </div>
+        <label className="flex items-start gap-3 text-sm text-ink cursor-pointer">
+          <input type="checkbox" checked={freeOnly} disabled={!policyLoaded} onChange={(e) => { previewVersion.current++; setApiCandidates([]); setFreeOnly(e.target.checked); }} className="mt-1 accent-violet" />
+          <span><b>Free only</b><span className="block text-mute mt-1">Use only selected free-tier models. Gemini and Groq pricing depends on your provider account; check its free tier.</span></span>
+        </label>
 
         {/* Footer Actions */}
         <div className="flex gap-2 pt-3">
           <Button
             variant="dark"
             onClick={handleSave}
-            disabled={isSaving}
+            disabled={isSaving || !policyLoaded}
             className="flex-1"
           >
             {isSaving ? 'Saving…' : 'Save changes'}

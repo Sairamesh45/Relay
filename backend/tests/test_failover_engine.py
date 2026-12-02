@@ -6,6 +6,7 @@ retry budgets, execution tracing, and streaming failure semantics (pre-chunk fai
 """
 
 import uuid
+from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -108,6 +109,21 @@ class TestFailoverEngine:
         db.commit = AsyncMock()
         db.add = MagicMock()
         return db
+
+    @pytest.mark.asyncio
+    async def test_free_only_without_eligible_models_explains_policy(self, test_context, mock_db):
+        user, key, policy = test_context
+        policy.maximum_cost_per_request = Decimal("0")
+        routing = MagicMock(get_ranked_candidates=AsyncMock(return_value=[]))
+        engine = FailoverExecutionEngine(routing_engine=routing)
+        request = ChatCompletionRequest(
+            model="auto", messages=[ChatMessage(role="user", content="Hello")]
+        )
+        with pytest.raises(OpenAIHTTPException) as exc:
+            await engine.execute_chat_completion(mock_db, user, key, request, "test", policy)
+        assert exc.value.status_code == 404
+        assert "Free only" in exc.value.detail["error"]["message"]
+        assert "allowed free-tier model" in exc.value.detail["error"]["message"]
 
     # --------------------------------------------------------------------------
     # 1. 3-Level Failover Hierarchy Organization

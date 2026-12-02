@@ -87,6 +87,21 @@ def openai_model_not_found_error(
     )
 
 
+def openai_no_free_model_error(model_id: str) -> OpenAIHTTPException:
+    """Explain why a free-only key has no eligible route without weakening its policy."""
+    return OpenAIHTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        message=(
+            f"No eligible model is available for '{model_id}' with Free only enabled. "
+            "Connect and sync a provider offering an allowed free-tier model. "
+            "Check the model's availability and your provider account's free tier."
+        ),
+        error_type="invalid_request_error",
+        code="model_not_found",
+        param="model",
+    )
+
+
 def openai_rate_limit_error(
     message: str = "Rate limit reached for requests.",
     retry_after: int = 60,

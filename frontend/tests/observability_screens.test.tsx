@@ -18,6 +18,7 @@ import { QuotaGauges } from '../src/components/reliability/QuotaGauges';
 import { CircuitBreakers } from '../src/components/reliability/CircuitBreakers';
 import { FailoverEventsTable } from '../src/components/reliability/FailoverEventsTable';
 import { RequestLogItem } from '@/types';
+import { api } from '@/api/client';
 
 // Helper wrapper providing context providers
 const renderWithProviders = (ui: React.ReactElement) => {
@@ -319,6 +320,18 @@ describe('Overview Dashboard (Overview.tsx)', () => {
 });
 
 describe('Request Explorer (RequestExplorer.tsx & components/requests/)', () => {
+  it('displays real request-log fields without inventing candidate scores', async () => {
+    const spy = vi.spyOn(api.usage, 'requests').mockResolvedValue({ logs: [{
+      id: 'log-1', created_at: '2026-12-02T10:00:00Z', gateway_model_id: 'groq:model',
+      provider: 'groq', provider_model_id: 'model', status: 'success', status_code: 200,
+      latency_ms: 125, input_tokens: 12, output_tokens: 7,
+    }] });
+    renderWithProviders(<RequestExplorer />);
+    expect(await screen.findByText(/Input tokens: 12/)).toHaveTextContent('Output tokens: 7');
+    expect(screen.getByText(/No candidate evaluation details recorded/i)).toBeInTheDocument();
+    expect(spy).toHaveBeenCalledWith({ limit: 100 }, true);
+    spy.mockRestore();
+  });
   it('renders 340px split layout with request list and detailed inspection', () => {
     renderWithProviders(<RequestExplorer initialRequests={mockRequests} />);
 
@@ -497,14 +510,10 @@ describe('Settings Screen (Settings.tsx)', () => {
     expect(screen.getAllByText(/Provider key added/i).length).toBeGreaterThan(0);
   });
 
-  it('opens confirmation modal when clicking Delete my data', () => {
+  it('does not offer unavailable data deletion', () => {
     renderWithProviders(<Settings initialAuditLogs={mockAuditLogs} />);
 
-    const deleteBtn = screen.getByRole('button', { name: /Delete my data/i });
-    fireEvent.click(deleteBtn);
-
-    expect(screen.getByText(/Delete account & gateway data\?/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Confirm deletion/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Data deletion unavailable/i })).toBeDisabled();
   });
 });
 
@@ -526,7 +535,7 @@ describe('Developer Docs (Docs.tsx)', () => {
     const curlTab = screen.getByRole('tab', { name: 'cURL' });
     fireEvent.click(curlTab);
     expect(
-      screen.getByText(/curl -X POST http:\/\/localhost:8000\/v1\/chat\/completions/i)
+      screen.getByText(/curl -X POST https:\/\/api\.relayapi\.site\/v1\/chat\/completions/i)
     ).toBeInTheDocument();
 
     // Click Node.js tab

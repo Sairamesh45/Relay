@@ -349,8 +349,11 @@ async def update_virtual_key_routing_policy(
 
     if payload.minimum_context_window is not None:
         policy.minimum_context_window = payload.minimum_context_window
-    if payload.maximum_cost_per_request is not None:
-        policy.maximum_cost_per_request = Decimal(str(payload.maximum_cost_per_request))
+    if "maximum_cost_per_request" in payload.model_fields_set:
+        policy.maximum_cost_per_request = (
+            Decimal(str(payload.maximum_cost_per_request))
+            if payload.maximum_cost_per_request is not None else None
+        )
 
     if payload.credential_selection_strategy is not None:
         policy.credential_selection_strategy = payload.credential_selection_strategy
@@ -455,9 +458,10 @@ async def preview_routing(
             sim_policy.preferred_credential_id = ov.preferred_credential_id
         if ov.minimum_context_window is not None:
             sim_policy.minimum_context_window = ov.minimum_context_window
-        if ov.maximum_cost_per_request is not None:
-            sim_policy.maximum_cost_per_request = Decimal(
-                str(ov.maximum_cost_per_request)
+        if "maximum_cost_per_request" in ov.model_fields_set:
+            sim_policy.maximum_cost_per_request = (
+                Decimal(str(ov.maximum_cost_per_request))
+                if ov.maximum_cost_per_request is not None else None
             )
         if ov.credential_selection_strategy is not None:
             sim_policy.credential_selection_strategy = ov.credential_selection_strategy

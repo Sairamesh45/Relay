@@ -1,6 +1,7 @@
 """Tests for production email authentication and user isolation."""
 
 import uuid
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select

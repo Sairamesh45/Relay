@@ -17,6 +17,7 @@ export const RequestExplorer: React.FC<RequestExplorerProps> = ({ initialRequest
   const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'rejected'>('all');
   const [isLoading, setIsLoading] = useState(!initialRequests);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date>(new Date());
   const isMountedRef = useRef(true);
 
@@ -25,7 +26,7 @@ export const RequestExplorer: React.FC<RequestExplorerProps> = ({ initialRequest
       setIsRefreshing(true);
     }
     try {
-      const res = await api.usage.requests({ limit: 100 });
+      const res = await api.usage.requests({ limit: 100 }, true);
       if (isMountedRef.current && res && Array.isArray(res.logs)) {
         const transformed: RequestLogItem[] = res.logs.map((log: any, idx: number) => {
           const isError = log.status === 'error' || (log.status_code && log.status_code >= 400);
@@ -37,25 +38,24 @@ export const RequestExplorer: React.FC<RequestExplorerProps> = ({ initialRequest
             keyName: log.virtual_api_key_name || (log.virtual_api_key_id ? `key-${String(log.virtual_api_key_id).slice(0, 6)}` : 'Direct'),
             modelServed: log.gateway_model_id || log.provider_model_id || 'Unknown',
             latencyFormatted: `${log.latency_ms ?? 0} ms`,
+            inputTokens: log.input_tokens,
+            outputTokens: log.output_tokens,
+            statusCode: log.status_code,
             isRejected: isError,
             outcomeText: isError
               ? `Rejected: ${log.error_summary || 'Error'}`
               : `Served by ${log.provider || 'Gateway'} ${log.provider_model_id || ''} in ${log.latency_ms ?? 0} ms`,
-            candidates: [
-              {
-                modelName: log.gateway_model_id || log.provider_model_id || 'Primary Model',
-                status: isError ? 'x' : 's',
-                reason: isError ? (log.error_summary || 'Execution failed') : 'Selected as primary optimal candidate',
-                score: isError ? 0 : 0.95,
-              },
-            ],
+            candidates: [],
           };
         });
         setRequests(transformed);
         setLastRefreshedAt(new Date());
+        setLoadError(false);
+      } else if (isMountedRef.current) {
+        setLoadError(true);
       }
     } catch {
-      // Keep existing requests on transient error
+      if (isMountedRef.current) setLoadError(true);
     } finally {
       if (isMountedRef.current) {
         setIsLoading(false);
@@ -96,8 +96,7 @@ export const RequestExplorer: React.FC<RequestExplorerProps> = ({ initialRequest
     return true;
   });
 
-  const selectedRequest =
-    filteredRequests[selectedIndex] || filteredRequests[0] || requests[0];
+  const selectedRequest = filteredRequests[selectedIndex] || filteredRequests[0];
 
   return (
     <div data-testid="request-explorer-page">
@@ -116,7 +115,7 @@ export const RequestExplorer: React.FC<RequestExplorerProps> = ({ initialRequest
           <p className="text-mute text-[15px] mt-2">
             Pick a request to inspect its routing evaluation, latency, and token metrics.
             <span className="text-xs text-mute/80 ml-2">
-              (Auto-refreshes every 4s · Updated {lastRefreshedAt.toLocaleTimeString()})
+              (Auto-refreshes every 10s · Updated {lastRefreshedAt.toLocaleTimeString()})
             </span>
           </p>
         </div>
@@ -181,6 +180,8 @@ export const RequestExplorer: React.FC<RequestExplorerProps> = ({ initialRequest
           </div>
         </div>
       </div>
+
+      {loadError && <p role="alert" className="mb-4 text-sm text-pink">Could not refresh request logs. Previously loaded results may be out of date.</p>}
 
       {/* 340px Split Layout */}
       {isLoading ? (

@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.gateway_errors import (
     openai_model_not_found_error,
+    openai_no_free_model_error,
     openai_provider_error,
 )
 from app.models.routing_decision_log import RoutingDecisionLog
@@ -269,6 +270,8 @@ class FailoverExecutionEngine:
         ranked = await self.routing_engine.get_ranked_candidates(db, ctx)
 
         if not ranked:
+            if policy.maximum_cost_per_request == 0:
+                raise openai_no_free_model_error(request.model)
             raise openai_model_not_found_error(model_id=request.model)
 
         # 2. Organize candidates into 3-level failover hierarchy
@@ -660,6 +663,23 @@ class FailoverExecutionEngine:
                         )
                         break
 
+            finally:
+                # record_candidate_success/failure normally releases a HALF_OPEN
+                # reservation.  This final guard also releases it if bookkeeping
+                # itself fails or the execution task is cancelled.
+                if probe_reserved:
+                    try:
+                        await self.circuit_breaker.release_candidate_probe(
+                            db=db,
+                            provider=cand.provider,
+                            credential_id=cand.credential_id,
+                            model_id=cand.provider_model_id,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "Failed to release candidate probe in finally: %s", e
+                        )
+
             # Backoff before next attempt
             if attempt_number < max_attempts:
                 backoff = effective_retry_policy.calculate_backoff(attempt_number)
@@ -743,6 +763,8 @@ class FailoverExecutionEngine:
         ranked = await self.routing_engine.get_ranked_candidates(db, ctx)
 
         if not ranked:
+            if policy.maximum_cost_per_request == 0:
+                raise openai_no_free_model_error(request.model)
             raise openai_model_not_found_error(model_id=request.model)
 
         candidate_pipeline = self.organize_failover_candidates(ranked, ctx, policy)
@@ -849,9 +871,6 @@ class FailoverExecutionEngine:
 
                     yield f"data: {chunk.model_dump_json()}\n\n"
 
-                # Successful complete stream
-                yield "data: [DONE]\n\n"
-
                 # Success state updates
                 try:
                     await self.health_service.record_success(
@@ -936,6 +955,10 @@ class FailoverExecutionEngine:
 
                 usage_recorded = True
                 stream_completed = True
+                # Do not expose a completed SSE stream before its circuit state
+                # and audit record are finalized.  A client can close immediately
+                # after [DONE], which previously misclassified success as cancel.
+                yield "data: [DONE]\n\n"
                 return
 
             except (asyncio.CancelledError, GeneratorExit):

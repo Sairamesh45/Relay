@@ -10,8 +10,8 @@ const PYTHON_SNIPPET = `from openai import OpenAI
 
 # Point client to your Relay Gateway
 client = OpenAI(
-    base_url="http://localhost:8000/v1",
-    api_key="sk-relay-4f9ac21e...",  # Your Relay Virtual Key
+    base_url="https://api.relayapi.site/v1",
+    api_key="YOUR_RELAY_VIRTUAL_KEY",
 )
 
 # Use "auto" to let Relay rank models by your key's strategy,
@@ -27,9 +27,9 @@ response = client.chat.completions.create(
 
 print(response.choices[0].message.content)`;
 
-const CURL_SNIPPET = `curl -X POST http://localhost:8000/v1/chat/completions \\
+const CURL_SNIPPET = `curl -X POST https://api.relayapi.site/v1/chat/completions \\
   -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer sk-relay-4f9ac21e..." \\
+  -H "Authorization: Bearer YOUR_RELAY_VIRTUAL_KEY" \\
   -d '{
     "model": "auto",
     "messages": [
@@ -43,8 +43,8 @@ const NODE_SNIPPET = `import OpenAI from "openai";
 
 // Point client to your Relay Gateway
 const client = new OpenAI({
-  baseURL: "http://localhost:8000/v1",
-  apiKey: "sk-relay-4f9ac21e...", // Your Relay Virtual Key
+  baseURL: "https://api.relayapi.site/v1",
+  apiKey: "YOUR_RELAY_VIRTUAL_KEY",
 });
 
 async function main() {

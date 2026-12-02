@@ -51,6 +51,25 @@ describe('API Client', () => {
     expect(headers.get('X-Dev-User-Id')).toBeNull();
   });
 
+  it('refreshes request logs on every forced request', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ logs: [] }) });
+    global.fetch = mockFetch;
+    await api.usage.requests({ limit: 100 }, true);
+    await api.usage.requests({ limit: 100 }, true);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFetch.mock.calls[0][0]).toContain('/usage/requests?limit=100');
+  });
+
+  it('uses the Gemini provider ID and credential-specific sync endpoint', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) });
+    global.fetch = mockFetch;
+    await api.providers.connect('google', 'test-key');
+    await api.providers.syncModels('credential-123');
+    expect(mockFetch.mock.calls[0][0]).toContain('/providers/gemini/credentials');
+    expect(mockFetch.mock.calls[1][0]).toContain('/models/sync');
+    expect(JSON.parse(mockFetch.mock.calls[1][1].body)).toEqual({ credential_id: 'credential-123' });
+  });
+
   describe('In-flight Request Deduplication', () => {
     it('shares a single network fetch between concurrent identical GET requests', async () => {
       let resolveFetch!: (val: any) => void;

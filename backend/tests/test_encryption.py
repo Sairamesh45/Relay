@@ -109,6 +109,13 @@ def test_invalid_encryption_key_length_rejected() -> None:
         resolve_encryption_key(short_bytes)
 
 
+def test_base64_key_decoding_matches_documented_32_byte_payload() -> None:
+    raw_key = b"0123456789abcdef0123456789abcdef"
+    padded = base64.urlsafe_b64encode(raw_key).decode("ascii")
+    assert resolve_encryption_key(padded) == raw_key
+    assert resolve_encryption_key(padded.rstrip("=")) == raw_key
+
+
 def test_duplicate_credential_detection_via_keyed_hmac(sample_key: str) -> None:
     """Verify that credential fingerprints are deterministic for identical keys and different for distinct keys."""
     key_a = "sk-test-key-alpha"

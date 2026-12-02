@@ -1,5 +1,6 @@
 """Tests for central ProviderManager registry and resolution."""
 
+import httpx
 import pytest
 
 from app.providers.adapters.gemini import GeminiProvider
@@ -116,3 +117,18 @@ def test_singleton_provider_manager() -> None:
     mgr1 = get_provider_manager()
     mgr2 = get_provider_manager()
     assert mgr1 is mgr2
+
+
+@pytest.mark.asyncio
+async def test_default_adapters_share_and_close_the_manager_http_client() -> None:
+    """Adapters remain compatible with the shared transport and its lifecycle."""
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: None))
+    mgr = ProviderManager(http_client=client)
+
+    assert all(
+        mgr.get_provider(provider_id)._http_client is client
+        for provider_id in ("gemini", "groq", "openrouter")
+    )
+
+    await mgr.close()
+    assert client.is_closed

@@ -8,7 +8,7 @@ import os
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app.core.config import get_settings
+from app.core.config import decode_credential_encryption_key, get_settings
 
 
 class EncryptionError(Exception):
@@ -54,45 +54,13 @@ def resolve_encryption_key(key: bytes | str | None = None) -> bytes:
             "Set a 32-byte key in environment variables."
         )
 
-    if isinstance(key, str):
-        clean_key = key.strip()
-        # 1. 64-character hex string (most common for 32-byte secrets)
-        if len(clean_key) == 64:
-            try:
-                hex_bytes = bytes.fromhex(clean_key)
-                if len(hex_bytes) == 32:
-                    return hex_bytes
-            except ValueError:
-                pass
-
-        # 2. Base64 encoded 32-byte string (typically 43-44 chars)
-        if 42 <= len(clean_key) <= 46:
-            for decoder in (base64.b64decode, base64.urlsafe_b64decode):
-                try:
-                    b64_bytes = decoder(clean_key)
-                    if len(b64_bytes) == 32:
-                        return b64_bytes
-                except Exception:
-                    pass
-
-        # 3. Direct 32-byte UTF-8 string
-        raw_bytes = clean_key.encode("utf-8")
-        if len(raw_bytes) == 32:
-            return raw_bytes
-
+    try:
+        return decode_credential_encryption_key(key)
+    except ValueError as exc:
         raise InvalidEncryptionKeyError(
-            f"Encryption key must resolve to exactly 32 bytes (got {len(raw_bytes)} bytes). "
-            "Provide 64 hex characters or a 32-byte base64-encoded string."
-        )
-
-    if isinstance(key, (bytes, bytearray)):
-        if len(key) != 32:
-            raise InvalidEncryptionKeyError(
-                f"Encryption key must be exactly 32 bytes (got {len(key)} bytes)."
-            )
-        return bytes(key)
-
-    raise InvalidEncryptionKeyError("Encryption key must be a string or bytes.")
+            "Encryption key must resolve to exactly 32 bytes. Provide 64 hex "
+            "characters, base64 encoding of 32 bytes, or 32 raw UTF-8 bytes."
+        ) from exc
 
 
 def resolve_key_ring() -> dict[int, bytes]:

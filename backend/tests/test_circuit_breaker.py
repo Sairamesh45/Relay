@@ -4,6 +4,7 @@ Tests CLOSED, OPEN, HALF_OPEN state transitions, observation windows, probe conc
 thundering herd protection, scope isolation, recovery thresholds, and event emission.
 """
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -176,6 +177,28 @@ class TestCircuitBreakerEngine:
         assert s2.success_count == 0
         assert s2.failure_count == 0
         assert s2.probe_requests_in_flight == 0
+
+    @pytest.mark.asyncio
+    async def test_half_open_probe_reservations_are_concurrency_limited_and_cleaned_up(
+        self, engine: CircuitBreakerEngine
+    ) -> None:
+        """Only one concurrent probe is admitted, and both terminal paths clear it."""
+        state = await engine.get_or_create_state(None, "provider", "groq")
+        state.state = CircuitState.HALF_OPEN
+
+        results = await asyncio.gather(
+            *(engine.allow_request(None, "provider", "groq") for _ in range(8))
+        )
+        assert results.count(True) == 1
+        assert state.probe_requests_in_flight == 1
+
+        await engine.record_success(None, "provider", "groq")
+        assert state.probe_requests_in_flight == 0
+
+        assert await engine.allow_request(None, "provider", "groq") is True
+        await engine.record_failure(None, "provider", "groq")
+        assert state.state == CircuitState.OPEN
+        assert state.probe_requests_in_flight == 0
 
     # --------------------------------------------------------------------------
     # 6. Scope Isolation: Provider vs Model vs Credential

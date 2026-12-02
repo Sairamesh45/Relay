@@ -5,7 +5,7 @@
  * in-flight Promise deduplication, and categorized stale-while-revalidate caching.
  */
 
-const BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1';
+const BASE_URL = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? 'https://api.relayapi.site/api/v1' : '/api/v1')).replace(/\/$/, '');
 
 export class ApiError extends Error {
   constructor(
@@ -203,6 +203,7 @@ export async function apiRequest<T = any>(
       }
 
       if (!response.ok) {
+        if (response.status === 401) clearCache();
         let errorData: any = null;
         try {
           errorData = await response.json();
@@ -238,7 +239,7 @@ export async function apiRequest<T = any>(
       return result;
     } catch (err) {
       // Stale-if-error fallback: if GET failed and we have unexpired cached data, fall back to it
-      if (isGet && !options.forceRefresh) {
+      if (isGet && !options.forceRefresh && !(err instanceof ApiError && (err.status === 401 || err.status === 403))) {
         const fallback = apiCache.get(cacheKey);
         if (fallback && Date.now() < fallback.expiresAt) {
           return fallback.data as T;
@@ -282,9 +283,16 @@ export const api = {
 
   auth: {
     me: () => api.get('/auth/me'),
-    email: (email: string, full_name?: string) =>
-      api.post('/auth/email', { email, full_name }),
-    google: (idToken: string) => api.post('/auth/google', { id_token: idToken }),
+    email: async (email: string, full_name?: string) => {
+      const result = await api.post('/auth/email', { email, full_name });
+      clearCache();
+      return result;
+    },
+    google: async (idToken: string) => {
+      const result = await api.post('/auth/google', { id_token: idToken });
+      clearCache();
+      return result;
+    },
     refresh: () => api.post('/auth/refresh'),
     logout: async () => {
       clearCache();
@@ -297,7 +305,7 @@ export const api = {
     list: () => api.get('/providers'),
     credentials: () => api.get('/providers/credentials'),
     connect: async (provider: string, apiKey: string) => {
-      const res = await api.post(`/providers/${provider}/credentials`, { api_key: apiKey });
+      const res = await api.post(`/providers/${provider === 'google' ? 'gemini' : provider}/credentials`, { api_key: apiKey });
       invalidateCache('/providers');
       invalidateCache('/models');
       invalidateCache('/reliability');
@@ -316,7 +324,7 @@ export const api = {
       return res;
     },
     syncModels: async (credentialId?: string) => {
-      const res = await api.post(credentialId ? `/providers/credentials/${credentialId}/models` : '/models/sync');
+      const res = await api.post('/models/sync', credentialId ? { credential_id: credentialId } : undefined);
       invalidateCache('/models');
       return res;
     },
@@ -368,7 +376,7 @@ export const api = {
       return res;
     },
     previewRouting: (id: string, weights?: any) =>
-      api.post(`/keys/${id}/routing/preview`, weights ? { weights } : {}),
+      api.post(`/keys/${id}/routing/preview`, weights ? { policy_overrides: weights } : {}),
   },
 
   routing: {
@@ -378,12 +386,12 @@ export const api = {
 
   usage: {
     summary: () => api.get('/usage/summary'),
-    requests: (params?: { limit?: number; offset?: number }) => {
+    requests: (params?: { limit?: number; offset?: number }, forceRefresh = false) => {
       const q = new URLSearchParams();
       if (params?.limit) q.set('limit', String(params.limit));
       if (params?.offset) q.set('offset', String(params.offset));
       const queryStr = q.toString() ? `?${q.toString()}` : '';
-      return api.get(`/usage/requests${queryStr}`);
+      return api.get(`/usage/requests${queryStr}`, { forceRefresh });
     },
     requestDetail: (id: string) => api.get(`/usage/requests/${id}`),
   },

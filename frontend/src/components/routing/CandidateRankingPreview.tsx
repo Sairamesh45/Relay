@@ -35,7 +35,7 @@ export const CandidateRankingPreview: React.FC<CandidateRankingPreviewProps> = (
 }) => {
   // Compute rankings dynamically based on weights if API candidates are not provided
   const rankedCandidates = useMemo(() => {
-    if (apiCandidates && apiCandidates.length > 0) {
+    if (apiCandidates) {
       return apiCandidates;
     }
 
@@ -72,6 +72,8 @@ export const CandidateRankingPreview: React.FC<CandidateRankingPreviewProps> = (
       <div className="border-t border-line divide-y divide-line">
         {isLoading ? (
           <div className="py-4 text-center text-mute text-sm">Evaluating candidates…</div>
+        ) : rankedCandidates.length === 0 ? (
+          <div className="py-4 text-center text-mute text-sm">No eligible models found.</div>
         ) : (
           rankedCandidates.map((cand, idx) => {
             const isFirst = idx === 0 && !cand.isPaused;

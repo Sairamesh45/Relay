@@ -28,6 +28,13 @@ export const RequestDetail: React.FC<RequestDetailProps> = ({ request }) => {
             : `Served by ${request.modelServed} in ${request.latencyFormatted}`)}
       </p>
 
+      {(request.inputTokens != null || request.outputTokens != null || request.statusCode != null) && (
+        <p className="text-[13px] text-mute mb-5">
+          {request.statusCode != null && `HTTP ${request.statusCode} · `}
+          Input tokens: {request.inputTokens ?? 'Unknown'} · Output tokens: {request.outputTokens ?? 'Unknown'}
+        </p>
+      )}
+
       {/* Candidate ranking evaluation tree */}
       <CandidateTree candidates={request.candidates} />
     </div>

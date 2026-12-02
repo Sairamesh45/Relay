@@ -821,6 +821,12 @@ Adding a new provider does not require modifying existing adapters:
 
 ## 13. Production Deployment
 
+The deployed management API base URL is `https://api.relayapi.site/api/v1`.
+The OpenAI-compatible SDK base URL is `https://api.relayapi.site/v1`.
+Set frontend `VITE_API_BASE_URL` to the management URL when overriding the
+production default. Request audit logs are available at
+`GET https://api.relayapi.site/api/v1/usage/requests` for the authenticated user.
+
 Use `.env` only as a local secret source; do not commit it. Production must provide
 unique values for `JWT_SECRET_KEY`, `VIRTUAL_KEY_HMAC_SECRET`, and
 `CREDENTIAL_ENCRYPTION_KEY`, plus a managed PostgreSQL and Redis URL. Set

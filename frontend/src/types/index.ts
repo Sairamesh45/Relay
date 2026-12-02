@@ -98,6 +98,9 @@ export interface RequestLogItem {
   latencyFormatted: string;
   isRejected: boolean;
   outcomeText: string;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  statusCode?: number;
   candidates: CandidateBreakdownItem[];
 }
 

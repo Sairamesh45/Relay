@@ -68,10 +68,7 @@ export const Keys: React.FC<KeysProps> = ({ initialKeys }) => {
       );
       showToast('Key revoked');
     } catch {
-      setKeys((prev) =>
-        prev.map((k) => (k.id === apiKey.id ? { ...k, isActive: false } : k))
-      );
-      showToast('Key revoked');
+      showToast('Could not revoke key');
     } finally {
       setRevokingId(null);
     }
@@ -87,7 +84,6 @@ export const Keys: React.FC<KeysProps> = ({ initialKeys }) => {
   // Handle saving routing policy edits
   const handleSavePolicy = async (keyId: string, policy: RoutingPolicyFormData) => {
     try {
-      await api.keys.updateRouting(keyId, policy);
       showToast('Routing policy updated');
       setKeys((prev) =>
         prev.map((k) =>

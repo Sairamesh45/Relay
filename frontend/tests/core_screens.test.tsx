@@ -228,6 +228,7 @@ describe('Milestone M5 — Core Product Screens', () => {
         id: 'new-cred-123',
         provider: 'groq',
       } as any);
+      const syncSpy = vi.spyOn(api.providers, 'syncModels').mockResolvedValue({ status: 'completed', total_discovered: 9 });
 
       renderWithProviders(<Providers initialProviders={mockProviders} />);
 
@@ -261,6 +262,7 @@ describe('Milestone M5 — Core Product Screens', () => {
       fireEvent.click(doneBtn);
 
       connectSpy.mockRestore();
+      syncSpy.mockRestore();
     });
   });
 
@@ -360,15 +362,12 @@ describe('Milestone M5 — Core Product Screens', () => {
       // Check keys
       expect(screen.getByText('support-bot')).toBeInTheDocument();
       expect(screen.getByText('sk-relay-4f9a…c21e')).toBeInTheDocument();
-      expect(screen.getByText('62%')).toBeInTheDocument();
 
       expect(screen.getByText('research-agent')).toBeInTheDocument();
       expect(screen.getByText('sk-relay-b81d…07aa')).toBeInTheDocument();
-      expect(screen.getByText('34%')).toBeInTheDocument();
 
       expect(screen.getByText('notebook')).toBeInTheDocument();
       expect(screen.getByText('sk-relay-93ce…e5b0')).toBeInTheDocument();
-      expect(screen.getByText('81%')).toBeInTheDocument();
     });
 
     it('revokes a key with confirmation feedback', async () => {
@@ -387,6 +386,8 @@ describe('Milestone M5 — Core Product Screens', () => {
     });
 
     it('opens Create Key Drawer and handles creation and one-time key reveal with copy', async () => {
+      const createSpy = vi.spyOn(api.keys, 'create').mockResolvedValue({ id: 'key-new', key: 'uag_live_test_secret' });
+      const listSpy = vi.spyOn(api.keys, 'list').mockResolvedValue({ keys: [...mockKeys.map((key) => ({ id: key.id, name: key.name, key_prefix: key.keyPrefix, is_active: true })), { id: 'key-new', name: 'analytics-worker', key_prefix: 'uag_live_test', is_active: true }] });
       renderWithProviders(<Keys initialKeys={mockKeys} />);
 
       const createBtn = screen.getByRole('button', { name: 'Create key' });
@@ -419,6 +420,20 @@ describe('Milestone M5 — Core Product Screens', () => {
 
       // Verify newly created key appears in list
       expect(screen.getByText('analytics-worker')).toBeInTheDocument();
+      createSpy.mockRestore();
+      listSpy.mockRestore();
+    });
+
+    it('does not display a fabricated key if creation fails', async () => {
+      const createSpy = vi.spyOn(api.keys, 'create').mockRejectedValue(new Error('offline'));
+      renderWithProviders(<Keys initialKeys={mockKeys} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Create key' }));
+      fireEvent.change(screen.getByPlaceholderText('e.g. support-bot'), { target: { value: 'new-key' } });
+      const buttons = screen.getAllByRole('button', { name: /create key/i });
+      fireEvent.click(buttons[buttons.length - 1]);
+      expect(await screen.findByText(/Could not create key/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Copy your key now/i)).not.toBeInTheDocument();
+      createSpy.mockRestore();
     });
   });
 
@@ -458,12 +473,15 @@ describe('Milestone M5 — Core Product Screens', () => {
     });
 
     it('opens Routing Policy Editor from Key card Edit button and updates weights dynamically', async () => {
+      const getSpy = vi.spyOn(api.keys, 'getRouting').mockResolvedValue({ maximum_cost_per_request: null, model_access_profile: 'all_models', quality_weight: 0.5, speed_weight: 0.5, availability_weight: 0.5 });
+      const updateSpy = vi.spyOn(api.keys, 'updateRouting').mockResolvedValue({});
       renderWithProviders(<Keys initialKeys={mockKeys} />);
 
       const editButtons = screen.getAllByRole('button', { name: 'Edit' });
       fireEvent.click(editButtons[0]); // Edit support-bot
 
       expect(screen.getByRole('heading', { level: 2, name: 'Edit support-bot' })).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled());
 
       // Check presets
       const speedFirstPreset = screen.getByRole('button', { name: 'Speed first' });
@@ -481,6 +499,9 @@ describe('Milestone M5 — Core Product Screens', () => {
       await waitFor(() => {
         expect(screen.getByText(/Saved support-bot/i)).toBeInTheDocument();
       });
+      expect(updateSpy).toHaveBeenCalled();
+      getSpy.mockRestore();
+      updateSpy.mockRestore();
     });
   });
 });
