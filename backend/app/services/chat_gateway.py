@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.gateway_errors import openai_internal_error, openai_provider_error
+from app.core.timing import get_current_timing_context
 from app.models.user import User
 from app.models.virtual_api_key import VirtualAPIKey
 from app.providers.exceptions import (
@@ -72,7 +73,12 @@ class ChatGatewayService:
         start_time = time.perf_counter()
 
         # 1. Rate limiting check
-        await self.rate_limiter.check_rate_limit(db, key.id)
+        timing = get_current_timing_context()
+        if timing is not None:
+            async with timing.measure("rate_limit"):
+                await self.rate_limiter.check_rate_limit(db, key.id)
+        else:
+            await self.rate_limiter.check_rate_limit(db, key.id)
 
         # 2. If a custom resolver was explicitly provided (e.g. legacy mocks in tests), preserve legacy behavior
         if self._custom_resolver:
@@ -173,7 +179,11 @@ class ChatGatewayService:
                 ) from exc
 
         # 3. Default path: Automatic 3-Level Failover & Execution Engine
-        policy = await self.routing_engine.get_or_create_policy(db, key, user)
+        if timing is not None:
+            async with timing.measure("policy"):
+                policy = await self.routing_engine.get_or_create_policy(db, key, user)
+        else:
+            policy = await self.routing_engine.get_or_create_policy(db, key, user)
         response, trace = await self.failover_engine.execute_chat_completion(
             db=db,
             user=user,
@@ -196,7 +206,12 @@ class ChatGatewayService:
         start_time = time.perf_counter()
 
         # 1. Rate limiting check
-        await self.rate_limiter.check_rate_limit(db, key.id)
+        timing = get_current_timing_context()
+        if timing is not None:
+            async with timing.measure("rate_limit"):
+                await self.rate_limiter.check_rate_limit(db, key.id)
+        else:
+            await self.rate_limiter.check_rate_limit(db, key.id)
 
         # 2. If a custom resolver was explicitly provided, preserve legacy behavior
         if self._custom_resolver:
@@ -285,7 +300,11 @@ class ChatGatewayService:
             return
 
         # 3. Default path: Failover & Execution Engine streaming with pre-chunk failover and post-chunk terminal SSE
-        policy = await self.routing_engine.get_or_create_policy(db, key, user)
+        if timing is not None:
+            async with timing.measure("policy"):
+                policy = await self.routing_engine.get_or_create_policy(db, key, user)
+        else:
+            policy = await self.routing_engine.get_or_create_policy(db, key, user)
         async for chunk_str in self.failover_engine.execute_stream_chat_completion(
             db=db,
             user=user,
