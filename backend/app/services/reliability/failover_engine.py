@@ -539,6 +539,16 @@ class FailoverExecutionEngine:
                 except Exception as e:
                     logger.warning("Failed to record success state or audit log: %s", e)
 
+                asyncio.create_task(
+                    self._record_success_telemetry_bg(
+                        provider=cand.provider,
+                        credential_id=cand.credential_id,
+                        provider_model_id=cand.provider_model_id,
+                        attempt_number=attempt_number,
+                        failover_level=failover_level,
+                    )
+                )
+
                 trace.finish(
                     final_status="success",
                     selected_candidate_id=record.candidate_id,
@@ -739,6 +749,47 @@ class FailoverExecutionEngine:
             message=f"Upstream provider error: {last_error_summary}",
             status_code=last_status_code,
         )
+
+    async def _record_success_telemetry_bg(
+        self,
+        *,
+        provider: str,
+        credential_id: uuid.UUID,
+        provider_model_id: str,
+        attempt_number: int,
+        failover_level: int,
+    ) -> None:
+        """Persist non-critical health, circuit-breaker, and failover telemetry off the critical path."""
+        try:
+            from app.db.session import get_session_factory
+
+            session_factory = get_session_factory()
+            async with session_factory() as bg_db:
+                await self.health_service.record_success(
+                    db=bg_db,
+                    credential_id=credential_id,
+                    model_id=provider_model_id,
+                )
+                await self.circuit_breaker.record_candidate_success(
+                    db=bg_db,
+                    provider=provider,
+                    credential_id=credential_id,
+                    model_id=provider_model_id,
+                )
+                if attempt_number > 1:
+                    await self.event_recorder.record_failover_succeeded(
+                        db=bg_db,
+                        provider=provider,
+                        candidate={
+                            "provider": provider,
+                            "model_id": provider_model_id,
+                            "credential_id": str(credential_id),
+                        },
+                        attempts=attempt_number,
+                        level=failover_level,
+                    )
+        except Exception as exc:
+            logger.debug("Background success telemetry failed: %s", exc)
 
     async def execute_stream_chat_completion(
         self,
