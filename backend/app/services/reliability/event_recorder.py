@@ -316,24 +316,22 @@ class EventRecorder:
         offset: int = 0,
     ) -> tuple[list[ReliabilityEvent], int]:
         """Fetch paginated reliability events filtered by current user's credentials."""
-        # Find user's credential IDs for authorization scoping
-        user_cred_stmt = select(ProviderCredential.id).where(
+        # Keep tenant scoping inside SQL and return the page plus total count in
+        # one cross-region round trip. Provider-wide events are visible only for
+        # providers for which the user owns a credential.
+        user_cred_ids = select(ProviderCredential.id).where(
             ProviderCredential.user_id == user_id
         )
-        user_cred_res = await db.execute(user_cred_stmt)
-        user_cred_ids = list(user_cred_res.scalars().all())
-
-        # Base query for events
-        stmt = select(ReliabilityEvent)
-        count_stmt = select(func.count(ReliabilityEvent.id))
-
-        conditions = []
-        if user_cred_ids:
-            # Match events linked to user's credentials or provider-wide events without credentials
-            conditions.append(
-                (ReliabilityEvent.credential_id.in_(user_cred_ids))
-                | (ReliabilityEvent.credential_id.is_(None))
+        user_providers = select(ProviderCredential.provider).where(
+            ProviderCredential.user_id == user_id
+        )
+        conditions = [
+            (ReliabilityEvent.credential_id.in_(user_cred_ids))
+            | (
+                ReliabilityEvent.credential_id.is_(None)
+                & ReliabilityEvent.provider.in_(user_providers)
             )
+        ]
 
         if event_type:
             conditions.append(ReliabilityEvent.event_type == event_type.strip().upper())
@@ -344,20 +342,22 @@ class EventRecorder:
         if model_id:
             conditions.append(ReliabilityEvent.model_id == model_id)
 
-        if conditions:
-            from sqlalchemy import and_
-
-            stmt = stmt.where(and_(*conditions))
-            count_stmt = count_stmt.where(and_(*conditions))
-
-        total_res = await db.execute(count_stmt)
-        total = total_res.scalar_one() or 0
+        from sqlalchemy import and_
 
         stmt = (
-            stmt.order_by(desc(ReliabilityEvent.timestamp)).limit(limit).offset(offset)
+            select(
+                ReliabilityEvent,
+                func.count().over().label("total_count"),
+            )
+            .where(and_(*conditions))
+            .order_by(desc(ReliabilityEvent.timestamp))
+            .limit(limit)
+            .offset(offset)
         )
         res = await db.execute(stmt)
-        events = list(res.scalars().all())
+        rows = res.all()
+        events = [row[0] for row in rows]
+        total = int(rows[0].total_count) if rows else 0
 
         return events, total
 

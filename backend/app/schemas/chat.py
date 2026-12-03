@@ -90,6 +90,7 @@ class ChatResponseMessage(BaseModel):
 
     role: str = "assistant"
     content: str | None = None
+    reasoning_content: str | None = None
 
 
 class ChatChoice(BaseModel):
@@ -117,6 +118,7 @@ class ChatChunkDelta(BaseModel):
 
     role: str | None = None
     content: str | None = None
+    reasoning_content: str | None = None
 
 
 class ChatChunkChoice(BaseModel):

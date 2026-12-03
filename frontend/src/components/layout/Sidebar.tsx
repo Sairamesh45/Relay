@@ -1,6 +1,7 @@
 import React from 'react';
 import { NavLink, Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
+import { prefetchDashboardRoute } from '@/routes/pageLoaders';
 
 interface SidebarProps {
   cooldownCount?: number;
@@ -50,6 +51,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ cooldownCount = 1 }) => {
           <NavLink
             key={item.to}
             to={item.to}
+            onMouseEnter={() => prefetchDashboardRoute(item.to)}
+            onFocus={() => prefetchDashboardRoute(item.to)}
             className={({ isActive }) =>
               `flex items-center justify-between px-3 py-[9px] rounded-[12px] text-[14.5px] transition-colors whitespace-nowrap ${
                 isActive

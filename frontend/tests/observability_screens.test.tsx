@@ -329,7 +329,8 @@ describe('Request Explorer (RequestExplorer.tsx & components/requests/)', () => 
     renderWithProviders(<RequestExplorer />);
     expect(await screen.findByText(/Input tokens: 12/)).toHaveTextContent('Output tokens: 7');
     expect(screen.getByText(/No candidate evaluation details recorded/i)).toBeInTheDocument();
-    expect(spy).toHaveBeenCalledWith({ limit: 100 }, true);
+    // The first mount uses the cache-aware request path; polling and manual refreshes force refresh.
+    expect(spy).toHaveBeenCalledWith({ limit: 100 }, false);
     spy.mockRestore();
   });
   it('renders 340px split layout with request list and detailed inspection', () => {

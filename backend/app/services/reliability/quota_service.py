@@ -433,17 +433,17 @@ class QuotaService:
                 QuotaState.resource_type == resource_type.lower().strip()
             )
 
-        # Count total
-        count_query = select(func.count()).select_from(query.subquery())
-        total_res = await db.execute(count_query)
-        total = total_res.scalar_one() or 0
-
-        # Order by observed_at descending
+        # Return page metadata with the records in one database round trip.
         paged_query = (
-            query.order_by(QuotaState.observed_at.desc()).limit(limit).offset(offset)
+            query.add_columns(func.count().over().label("total_count"))
+            .order_by(QuotaState.observed_at.desc())
+            .limit(limit)
+            .offset(offset)
         )
         res = await db.execute(paged_query)
-        items = list(res.scalars().all())
+        rows = res.all()
+        items = [row[0] for row in rows]
+        total = int(rows[0].total_count) if rows else 0
 
         return items, total
 

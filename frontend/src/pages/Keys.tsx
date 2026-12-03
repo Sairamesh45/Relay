@@ -3,7 +3,7 @@ import { Button } from '@/components/ui';
 import { KeyCard, CreateKeyDrawer } from '@/components/keys';
 import { RoutingPolicyEditor, RoutingPolicyFormData } from '@/components/routing';
 import { VirtualAPIKey } from '@/types';
-import { api } from '@/api/client';
+import { api, getCachedResponse } from '@/api/client';
 import { useToast } from '@/context/ToastContext';
 
 interface KeysProps {
@@ -13,11 +13,12 @@ interface KeysProps {
 export const Keys: React.FC<KeysProps> = ({ initialKeys }) => {
   const { showToast } = useToast();
 
+  const cachedKeysRes = initialKeys ? undefined : getCachedResponse<{ keys?: any[] }>('/keys');
   const [keys, setKeys] = useState<VirtualAPIKey[]>(initialKeys || []);
   const [isCreateDrawerOpen, setIsCreateDrawerOpen] = useState(false);
   const [editingKey, setEditingKey] = useState<VirtualAPIKey | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(!initialKeys);
+  const [isLoading, setIsLoading] = useState(!initialKeys && !cachedKeysRes);
 
   // Fetch keys from backend API
   const fetchKeys = useCallback(async () => {

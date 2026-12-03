@@ -4,7 +4,7 @@ import { Sparkline } from '@/components/ui/Sparkline';
 import { TokenMetrics } from '@/components/analytics/TokenMetrics';
 import { CostBreakdown } from '@/components/analytics/CostBreakdown';
 import { VolumeTrends } from '@/components/analytics/VolumeTrends';
-import { api } from '@/api/client';
+import { api, getCachedResponse } from '@/api/client';
 import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 
 interface AnalyticsProps {
@@ -12,8 +12,10 @@ interface AnalyticsProps {
 }
 
 export const Analytics: React.FC<AnalyticsProps> = ({ initialSummary }) => {
-  const [summaryData, setSummaryData] = useState<any>(initialSummary || null);
-  const [requestsList, setRequestsList] = useState<any[]>([]);
+  const cachedSummary = initialSummary ?? getCachedResponse('/usage/summary');
+  const cachedRequests = getCachedResponse<{ logs?: any[] }>('/usage/requests?limit=100');
+  const [summaryData, setSummaryData] = useState<any>(cachedSummary || null);
+  const [requestsList, setRequestsList] = useState<any[]>(cachedRequests?.logs || []);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date>(new Date());
   const isMountedRef = useRef(true);

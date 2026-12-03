@@ -19,7 +19,11 @@ from httpx import ASGITransport, AsyncClient
 
 from app.core.config import get_settings
 from app.main import app
-from tests.e2e.conftest import MockProviderController
+from tests.e2e.conftest import (  # noqa: F401
+    MockProviderController,
+    mock_controller,
+    mock_providers,
+)
 
 settings = get_settings()
 

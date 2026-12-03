@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
+from app.core.redis_cache import get_cached_json, set_cached_json
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.gateway_usage import (
@@ -32,7 +33,14 @@ async def get_usage_summary(
     provider: str | None = Query(None, description="Optional provider filter"),
 ) -> GatewayUsageSummaryResponse:
     """Retrieve aggregated usage statistics strictly for the authenticated user."""
-    return await usage_service.get_usage_summary(db=db, user=user, provider=provider)
+    cache_key = f"relay:cache:usage_summary:{user.id}:{provider or 'all'}"
+    cached = await get_cached_json(cache_key)
+    if cached is not None:
+        return GatewayUsageSummaryResponse.model_validate(cached)
+
+    result = await usage_service.get_usage_summary(db=db, user=user, provider=provider)
+    await set_cached_json(cache_key, result.model_dump(mode="json"), ttl_seconds=15)
+    return result
 
 
 @router.get(

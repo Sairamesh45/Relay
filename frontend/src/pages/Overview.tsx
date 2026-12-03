@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { GlassCard } from '@/components/ui/GlassCard';
 import { Sparkline } from '@/components/ui/Sparkline';
 import { Pill } from '@/components/ui/Pill';
-import { api } from '@/api/client';
+import { api, getCachedResponse } from '@/api/client';
 import { useAuth } from '@/context/AuthContext';
 import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 
@@ -30,8 +30,10 @@ export const Overview: React.FC<OverviewProps> = ({
   initialPinkHours,
 }) => {
   const { user } = useAuth();
-  const [usageSummary, setUsageSummary] = useState<any>(initialSummary || null);
-  const [reliabilitySummary, setReliabilitySummary] = useState<any>(initialReliability || null);
+  const cachedSummary = initialSummary ?? getCachedResponse('/usage/summary');
+  const cachedReliability = initialReliability ?? getCachedResponse('/reliability/summary');
+  const [usageSummary, setUsageSummary] = useState<any>(cachedSummary || null);
+  const [reliabilitySummary, setReliabilitySummary] = useState<any>(cachedReliability || null);
   const [liveFeed, setLiveFeed] = useState<LiveFeedItem[]>(initialFeed || []);
   const [hourlyBars, setHourlyBars] = useState<number[]>(
     initialHourlyBars || new Array(24).fill(0)
@@ -40,7 +42,7 @@ export const Overview: React.FC<OverviewProps> = ({
   const [hoveredHour, setHoveredHour] = useState<number | null>(null);
   const [isLiveActive, setIsLiveActive] = useState<boolean>(true);
   const [isLoading, setIsLoading] = useState<boolean>(
-    !initialSummary && !initialReliability && !initialFeed
+    !cachedSummary && !cachedReliability && !initialFeed
   );
 
   // Dynamic greeting based on current time and authenticated user

@@ -5,6 +5,7 @@ Level 3: diff model diff provider), non-retryable error rules, health/cooldown s
 retry budgets, execution tracing, and streaming failure semantics (pre-chunk failover vs post-chunk terminal SSE).
 """
 
+import asyncio
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -14,6 +15,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.gateway_errors import OpenAIHTTPException
+from app.core.timing import RequestTimingContext, current_timing_context
 from app.models.routing_policy import VirtualKeyRoutingPolicy
 from app.models.user import User
 from app.models.virtual_api_key import VirtualAPIKey
@@ -235,14 +237,19 @@ class TestFailoverEngine:
             model="groq:llama-70b", messages=[ChatMessage(role="user", content="Hi")]
         )
 
-        response, trace = await engine.execute_chat_completion(
-            db=mock_db,
-            user=user,
-            key=key,
-            request=chat_req,
-            request_id="req-lvl1-test",
-            policy=policy,
-        )
+        timing = RequestTimingContext()
+        token = current_timing_context.set(timing)
+        try:
+            response, trace = await engine.execute_chat_completion(
+                db=mock_db,
+                user=user,
+                key=key,
+                request=chat_req,
+                request_id="req-lvl1-test",
+                policy=policy,
+            )
+        finally:
+            current_timing_context.reset(token)
 
         assert response == mock_resp
         assert trace.total_attempts == 2
@@ -251,6 +258,7 @@ class TestFailoverEngine:
         assert trace.attempts[0].status == "failed"
         assert trace.attempts[0].error_category.lower() == "rate_limited"
         assert trace.attempts[1].status == "success"
+        assert timing.durations["retry_wait"] > 0
 
     # --------------------------------------------------------------------------
     # 3. Level 2 Failover Execution: Model Unavailable -> Compatible Model Same Provider
@@ -790,3 +798,173 @@ class TestFailoverEngine:
         assert received_chunks[2] == "data: [DONE]\n\n"
         # Candidate 2 was NEVER invoked
         assert mock_adapter.stream_chat_completion.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_records_gateway_phases_without_changing_response(
+        self,
+        test_context: tuple[User, VirtualAPIKey, VirtualKeyRoutingPolicy],
+        mock_db: AsyncMock,
+    ) -> None:
+        """Routing, credential, upstream, and persistence phases are numeric."""
+        user, key, policy = test_context
+        candidate = make_dummy_scored_candidate(
+            "groq", "llama-70b", uuid.uuid4(), score=0.95
+        )
+
+        async def get_ranked(*args: Any, **kwargs: Any) -> list[ScoredCandidate]:
+            await asyncio.sleep(0.001)
+            return [candidate]
+
+        async def decrypt(*args: Any, **kwargs: Any) -> str:
+            await asyncio.sleep(0.001)
+            return "valid-key"
+
+        response = ChatCompletionResponse(model="groq:llama-70b", choices=[])
+
+        async def complete(*args: Any, **kwargs: Any) -> ChatCompletionResponse:
+            await asyncio.sleep(0.001)
+            return response
+
+        async def persist(*args: Any, **kwargs: Any) -> None:
+            await asyncio.sleep(0.001)
+
+        health = MagicMock()
+        health.get_health = AsyncMock(return_value=None)
+        health.is_candidate_eligible = MagicMock(return_value=True)
+        health.record_success = AsyncMock()
+        circuit = MagicMock(
+            spec=[
+                "can_execute_candidate",
+                "record_candidate_success",
+                "release_candidate_probe",
+            ]
+        )
+        circuit.can_execute_candidate = AsyncMock(return_value=True)
+        circuit.record_candidate_success = AsyncMock()
+        circuit.release_candidate_probe = AsyncMock()
+
+        adapter = MagicMock(create_chat_completion=AsyncMock(side_effect=complete))
+        engine = FailoverExecutionEngine(
+            routing_engine=MagicMock(
+                get_ranked_candidates=AsyncMock(side_effect=get_ranked)
+            ),
+            provider_manager=MagicMock(get_provider=MagicMock(return_value=adapter)),
+            health_service=health,
+            circuit_breaker=circuit,
+            credential_pool=MagicMock(
+                decrypt_credential=AsyncMock(side_effect=decrypt)
+            ),
+            usage_service=MagicMock(record_request=AsyncMock(side_effect=persist)),
+            retry_budget_enforcer=RetryBudgetEnforcer(),
+        )
+        request = ChatCompletionRequest(
+            model="groq:llama-70b",
+            messages=[ChatMessage(role="user", content="Hi")],
+        )
+        timing = RequestTimingContext()
+        token = current_timing_context.set(timing)
+        try:
+            actual, trace = await engine.execute_chat_completion(
+                db=mock_db,
+                user=user,
+                key=key,
+                request=request,
+                request_id="req-timing",
+                policy=policy,
+            )
+        finally:
+            current_timing_context.reset(token)
+
+        assert actual is response
+        assert trace.final_status == "success"
+        for phase in ("route", "credential", "upstream", "persist"):
+            assert isinstance(timing.durations[phase], float)
+            assert timing.durations[phase] > 0
+
+    @pytest.mark.asyncio
+    async def test_streaming_records_ttfc_tail_and_completion_without_buffering(
+        self,
+        test_context: tuple[User, VirtualAPIKey, VirtualKeyRoutingPolicy],
+        mock_db: AsyncMock,
+    ) -> None:
+        """Streaming timing records milestones while chunks are yielded unchanged."""
+        user, key, policy = test_context
+        candidate = make_dummy_scored_candidate(
+            "groq", "llama-70b", uuid.uuid4(), score=0.95
+        )
+        chunk = MagicMock(
+            model_dump_json=lambda: '{"choices":[{"delta":{"content":"Hi"}}]}',
+            usage=None,
+        )
+
+        async def stream(*args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(0.001)
+            yield chunk
+            await asyncio.sleep(0.001)
+
+        health = MagicMock()
+        health.get_health = AsyncMock(return_value=None)
+        health.is_candidate_eligible = MagicMock(return_value=True)
+        health.record_success = AsyncMock()
+        circuit = MagicMock(
+            spec=[
+                "can_execute_candidate",
+                "record_candidate_success",
+                "release_candidate_probe",
+            ]
+        )
+        circuit.can_execute_candidate = AsyncMock(return_value=True)
+        circuit.record_candidate_success = AsyncMock()
+        circuit.release_candidate_probe = AsyncMock()
+
+        adapter = MagicMock(stream_chat_completion=MagicMock(side_effect=stream))
+        engine = FailoverExecutionEngine(
+            routing_engine=MagicMock(
+                get_ranked_candidates=AsyncMock(return_value=[candidate])
+            ),
+            provider_manager=MagicMock(get_provider=MagicMock(return_value=adapter)),
+            health_service=health,
+            circuit_breaker=circuit,
+            credential_pool=MagicMock(
+                decrypt_credential=AsyncMock(return_value="valid-key")
+            ),
+            usage_service=MagicMock(record_request=AsyncMock()),
+            retry_budget_enforcer=RetryBudgetEnforcer(),
+        )
+        request = ChatCompletionRequest(
+            model="groq:llama-70b",
+            messages=[ChatMessage(role="user", content="Hi")],
+            stream=True,
+        )
+        timing = RequestTimingContext()
+        token = current_timing_context.set(timing)
+        try:
+            received = [
+                item
+                async for item in engine.execute_stream_chat_completion(
+                    db=mock_db,
+                    user=user,
+                    key=key,
+                    request=request,
+                    request_id="req-stream-timing",
+                    policy=policy,
+                )
+            ]
+        finally:
+            current_timing_context.reset(token)
+
+        assert received == [
+            'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+            "data: [DONE]\n\n",
+        ]
+        for phase in (
+            "route",
+            "credential",
+            "upstream",
+            "upstream_ttfc",
+            "upstream_stream_tail",
+            "persist",
+        ):
+            assert isinstance(timing.durations[phase], float)
+            assert timing.durations[phase] >= 0
+        assert timing.durations["upstream"] >= timing.durations["upstream_ttfc"]

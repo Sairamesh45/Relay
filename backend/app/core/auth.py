@@ -7,6 +7,7 @@ import json
 import logging
 import time
 import uuid
+from collections import OrderedDict
 from typing import Annotated, Any
 
 import jwt
@@ -15,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.timing import get_current_timing_context
 from app.db.session import get_db
 from app.models.user import User
 
@@ -23,6 +25,63 @@ settings = get_settings()
 
 DEFAULT_DEV_USER_EMAIL = "developer@gateway.local"
 DEFAULT_DEV_USER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
+
+_user_auth_cache: OrderedDict[uuid.UUID, tuple[float, dict[str, Any]]] = OrderedDict()
+
+
+def clear_user_auth_cache(user_id: uuid.UUID | None = None) -> None:
+    """Clear cached dashboard identity metadata.
+
+    The cache never contains cookies or bearer tokens. A targeted clear is
+    useful for account mutations; logout requires no clear because an absent or
+    invalid token cannot reach the cache.
+    """
+    if user_id is None:
+        _user_auth_cache.clear()
+    else:
+        _user_auth_cache.pop(user_id, None)
+
+
+def _cache_user(user: User) -> None:
+    ttl = max(0.0, settings.AUTH_USER_CACHE_TTL_SECONDS)
+    if ttl == 0:
+        return
+    snapshot = {
+        "id": user.id,
+        "email": user.email,
+        "is_active": user.is_active,
+        "oauth_provider": user.oauth_provider,
+        "oauth_sub": user.oauth_sub,
+        "full_name": user.full_name,
+        "avatar_url": user.avatar_url,
+        "created_at": user.created_at,
+        "updated_at": user.updated_at,
+    }
+    _user_auth_cache[user.id] = (time.monotonic() + ttl, snapshot)
+    _user_auth_cache.move_to_end(user.id)
+    max_entries = max(1, settings.AUTH_USER_CACHE_MAX_ENTRIES)
+    while len(_user_auth_cache) > max_entries:
+        _user_auth_cache.popitem(last=False)
+
+
+def _get_cached_user(user_id: uuid.UUID) -> User | None:
+    cached = _user_auth_cache.get(user_id)
+    if cached is None:
+        return None
+    expires_at, snapshot = cached
+    if time.monotonic() >= expires_at:
+        _user_auth_cache.pop(user_id, None)
+        return None
+    _user_auth_cache.move_to_end(user_id)
+    return User(**snapshot)
+
+
+async def _timed_execute(db: AsyncSession, statement: Any) -> Any:
+    timing = get_current_timing_context()
+    if timing is None:
+        return await db.execute(statement)
+    async with timing.measure("db"):
+        return await db.execute(statement)
 
 
 def _base64url_decode(s: str) -> bytes:
@@ -104,7 +163,7 @@ def verify_and_decode_supabase_jwt(token: str) -> dict[str, Any]:
     return payload
 
 
-async def get_current_user(
+async def _get_current_user_impl(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db)],
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
@@ -164,7 +223,14 @@ async def get_current_user(
                     headers={"WWW-Authenticate": "Bearer"},
                 ) from exc
 
-            result = await db.execute(select(User).where(User.id == user_uuid))
+            cached_user = _get_cached_user(user_uuid)
+            if cached_user is not None:
+                timing = get_current_timing_context()
+                if timing is not None:
+                    timing.record("auth_cache", 0.01)
+                return cached_user
+
+            result = await _timed_execute(db, select(User).where(User.id == user_uuid))
             user = result.scalar_one_or_none()
 
             if user is None:
@@ -180,6 +246,7 @@ async def get_current_user(
                     detail="User account is inactive.",
                 )
 
+            _cache_user(user)
             return user
 
         except jwt.ExpiredSignatureError as exc:
@@ -222,11 +289,19 @@ async def get_current_user(
                 payload.get("email") or f"user-{str(user_uuid)[:8]}@relay-user.internal"
             ).lower()
 
-            result = await db.execute(select(User).where(User.id == user_uuid))
+            cached_user = _get_cached_user(user_uuid)
+            if cached_user is not None:
+                timing = get_current_timing_context()
+                if timing is not None:
+                    timing.record("auth_cache", 0.01)
+                return cached_user
+
+            result = await _timed_execute(db, select(User).where(User.id == user_uuid))
             user = result.scalar_one_or_none()
 
             if user is None:
-                email_result = await db.execute(
+                email_result = await _timed_execute(
+                    db,
                     select(User).where(User.email == user_email)
                 )
                 existing_email_user = email_result.scalar_one_or_none()
@@ -248,6 +323,7 @@ async def get_current_user(
                     detail="User account is inactive.",
                 ) from err
 
+            _cache_user(user)
             return user
 
     # 3. Development identity fallback (only permitted when APP_ENV == 'development' AND ENABLE_DEV_AUTH is True AND X-Dev-User-Id header is explicitly provided)
@@ -277,11 +353,15 @@ async def get_current_user(
         email = f"user-{str(dev_id)[:8]}@gateway.local"
 
     # Query or auto-provision the development user in the database
-    result = await db.execute(select(User).where(User.id == dev_id))
+    cached_user = _get_cached_user(dev_id)
+    if cached_user is not None:
+        return cached_user
+
+    result = await _timed_execute(db, select(User).where(User.id == dev_id))
     user = result.scalar_one_or_none()
 
     if user is None:
-        email_result = await db.execute(select(User).where(User.email == email))
+        email_result = await _timed_execute(db, select(User).where(User.email == email))
         existing_email_user = email_result.scalar_one_or_none()
         if existing_email_user is not None:
             user = existing_email_user
@@ -301,4 +381,24 @@ async def get_current_user(
             detail="User account is inactive.",
         )
 
+    _cache_user(user)
     return user
+
+
+async def get_current_user(
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_dev_user_id: Annotated[str | None, Header(alias="X-Dev-User-Id")] = None,
+    x_dev_user_email: Annotated[str | None, Header(alias="X-Dev-User-Email")] = None,
+) -> User:
+    """Resolve a verified dashboard identity and record the full auth phase."""
+    timing = get_current_timing_context()
+    if timing is None:
+        return await _get_current_user_impl(
+            request, db, authorization, x_dev_user_id, x_dev_user_email
+        )
+    async with timing.measure("auth"):
+        return await _get_current_user_impl(
+            request, db, authorization, x_dev_user_id, x_dev_user_email
+        )

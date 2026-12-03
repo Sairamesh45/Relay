@@ -11,6 +11,7 @@ from app.providers.exceptions import (
     ProviderUnavailableError,
     RateLimitError,
 )
+from app.schemas.chat import ChatCompletionRequest
 
 
 @pytest.mark.asyncio
@@ -184,3 +185,82 @@ async def test_groq_malformed_json() -> None:
         adapter = GroqProvider(http_client=client)
         with pytest.raises(ProviderRequestError):
             await adapter.list_models("gsk_test")
+
+
+@pytest.mark.asyncio
+async def test_groq_preserves_reasoning_content_when_visible_content_is_empty() -> None:
+    """Groq reasoning-only completions remain observable and OpenAI-compatible."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-reasoning",
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "Groq reasoning trace",
+                        },
+                        "finish_reason": "length",
+                    }
+                ],
+            },
+        )
+
+    request = ChatCompletionRequest(
+        model="auto", messages=[{"role": "user", "content": "Hello"}]
+    )
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await GroqProvider(http_client=client).create_chat_completion(
+            "gsk_test", request, "openai/gpt-oss-20b"
+        )
+
+    message = response.choices[0].message
+    assert message.content == ""
+    assert message.reasoning_content == "Groq reasoning trace"
+    assert response.model_dump()["choices"][0]["message"] == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Groq reasoning trace",
+    }
+
+
+@pytest.mark.asyncio
+async def test_groq_stream_preserves_reasoning_delta() -> None:
+    """Groq's reasoning field is normalized on streamed deltas."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"id":"chunk-1","created":1,"choices":[{"index":0,'
+                '"delta":{"reasoning":"thinking"},"finish_reason":null}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    request = ChatCompletionRequest(
+        model="auto",
+        messages=[{"role": "user", "content": "Hello"}],
+        stream=True,
+    )
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        chunks = [
+            chunk
+            async for chunk in GroqProvider(http_client=client).stream_chat_completion(
+                "gsk_test", request, "openai/gpt-oss-20b"
+            )
+        ]
+
+    assert len(chunks) == 1
+    delta = chunks[0].choices[0].delta
+    assert delta.content is None
+    assert delta.reasoning_content == "thinking"
+    assert '"reasoning_content":"thinking"' in chunks[0].model_dump_json()

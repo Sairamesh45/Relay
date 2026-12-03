@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
+from app.core.redis_cache import get_cached_json, set_cached_json
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.model import (
@@ -76,7 +77,16 @@ async def list_models(
     Aggregates provider-specific offerings under canonical model identities while ensuring
     strict user credential isolation.
     """
-    return await registry_service.list_models_for_user(
+    cache_key = (
+        f"relay:cache:models:{user.id}:{provider or 'all'}:{modality or 'all'}:"
+        f"{input_modality or 'all'}:{output_modality or 'all'}:{capability or 'all'}:"
+        f"{availability_status or 'all'}:{limit}:{offset}"
+    )
+    cached = await get_cached_json(cache_key)
+    if cached is not None:
+        return UnifiedModelListResponse.model_validate(cached)
+
+    result = await registry_service.list_models_for_user(
         db=db,
         user=user,
         provider=provider,
@@ -88,6 +98,8 @@ async def list_models(
         limit=limit,
         offset=offset,
     )
+    await set_cached_json(cache_key, result.model_dump(mode="json"), ttl_seconds=30)
+    return result
 
 
 @router.get(

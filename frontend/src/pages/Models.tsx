@@ -8,7 +8,7 @@ import {
   ModelRowData,
   ModelRoute,
 } from '@/components/models';
-import { api } from '@/api/client';
+import { api, getCachedResponse } from '@/api/client';
 import { useToast } from '@/context/ToastContext';
 
 interface ModelsProps {
@@ -18,11 +18,12 @@ interface ModelsProps {
 export const Models: React.FC<ModelsProps> = ({ initialModels }) => {
   const navigate = useNavigate();
   const { showToast } = useToast();
+  const cachedModelsRes = initialModels ? undefined : getCachedResponse<{ items?: any[] }>('/models?limit=500');
   const [models, setModels] = useState<ModelRowData[]>(initialModels || []);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCapability, setSelectedCapability] = useState<CapabilityFilter>('All');
   const [isSyncing, setIsSyncing] = useState(false);
-  const [isLoading, setIsLoading] = useState(!initialModels);
+  const [isLoading, setIsLoading] = useState(!initialModels && !cachedModelsRes);
 
   // Fetch models from backend
   const fetchModels = useCallback(async () => {

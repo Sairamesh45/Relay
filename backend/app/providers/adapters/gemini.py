@@ -66,9 +66,22 @@ class GeminiProvider(BaseProvider):
         headers = self._get_headers(clean_key)
         params = {"pageSize": 1}
 
-        response = await self._execute_request(
-            "GET", url, headers=headers, params=params
-        )
+        try:
+            response = await self._execute_request(
+                "GET", url, headers=headers, params=params
+            )
+        except ProviderRequestError as exc:
+            msg = str(exc)
+            if exc.status_code in (401, 403) or (
+                exc.status_code == 400
+                and ("API_KEY_INVALID" in msg or "API key not valid" in msg)
+            ):
+                raise InvalidCredentialsError(
+                    "Google Gemini API key validation failed: invalid API key",
+                    provider=self.provider_id,
+                    status_code=exc.status_code,
+                ) from exc
+            raise
 
         if response.status_code == 200:
             return True

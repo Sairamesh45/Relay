@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import secrets
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -202,7 +202,8 @@ class VirtualKeyService:
         """Authenticate an incoming Bearer virtual key and resolve its owner.
 
         Validates key structure, constant-time HMAC digest, revocation, and expiration.
-        Updates last_used_at asynchronously.
+        Updates last_used_at at a bounded interval to avoid a write transaction
+        on every gateway request.
         """
         timing = get_current_timing_context()
         if timing:
@@ -253,13 +254,21 @@ class VirtualKeyService:
         if key.expires_at is not None and key.expires_at < now:
             raise ExpiredVirtualKeyError("API key has expired.")
 
-        # Update last_used_at safely
-        key.last_used_at = now
-        if timing:
-            async with timing.measure("db"):
+        # Persist telemetry on first use and then at a bounded interval. API-key
+        # validity is still read from the database on every request, so this does
+        # not weaken revocation or expiry enforcement.
+        write_interval = timedelta(
+            seconds=max(
+                0, settings.VIRTUAL_KEY_LAST_USED_WRITE_INTERVAL_SECONDS
+            )
+        )
+        if key.last_used_at is None or now - key.last_used_at >= write_interval:
+            key.last_used_at = now
+            if timing:
+                async with timing.measure("db"):
+                    await db.commit()
+            else:
                 await db.commit()
-        else:
-            await db.commit()
 
         return key, key.user
 

@@ -1,4 +1,4 @@
-import React, { lazy, Suspense } from 'react';
+import React, { Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { GoogleOAuthProvider } from '@react-oauth/google';
 import { Analytics as VercelAnalytics } from '@vercel/analytics/react';
@@ -6,25 +6,12 @@ import { SpeedInsights } from '@vercel/speed-insights/react';
 import { AuthProvider } from '@/context/AuthContext';
 import { ToastProvider } from '@/context/ToastContext';
 import { AppLayout } from '@/components/layout/AppLayout';
-
-const Landing = lazy(async () => ({
-  default: (await import('@/pages/Landing')).Landing,
-}));
-const Auth = lazy(async () => ({
-  default: (await import('@/pages/Auth')).Auth,
-}));
-const Overview = lazy(() => import('@/pages/Overview'));
-const Providers = lazy(() => import('@/pages/Providers'));
-const Models = lazy(() => import('@/pages/Models'));
-const Keys = lazy(() => import('@/pages/Keys'));
-const RequestExplorer = lazy(() => import('@/pages/RequestExplorer'));
-const Analytics = lazy(() => import('@/pages/Analytics'));
-const Reliability = lazy(() => import('@/pages/Reliability'));
-const Settings = lazy(() => import('@/pages/Settings'));
-const Docs = lazy(() => import('@/pages/Docs'));
+import { LazyPages } from '@/routes/pageLoaders';
 
 const googleClientId =
   import.meta.env.VITE_GOOGLE_CLIENT_ID || 'dummy-google-client-id';
+
+const PublicRouteFallback = () => <div className="min-h-screen bg-marshmallow" />;
 
 export const App: React.FC = () => {
   return (
@@ -32,25 +19,37 @@ export const App: React.FC = () => {
       <AuthProvider>
         <ToastProvider>
           <BrowserRouter>
-            <Suspense fallback={<div className="min-h-screen bg-marshmallow" />}>
-              <Routes>
-                <Route path="/" element={<Landing />} />
-                <Route path="/login" element={<Auth />} />
-                <Route path="/app" element={<AppLayout />}>
-                  <Route index element={<Navigate to="/app/overview" replace />} />
-                  <Route path="overview" element={<Overview />} />
-                  <Route path="providers" element={<Providers />} />
-                  <Route path="models" element={<Models />} />
-                  <Route path="keys" element={<Keys />} />
-                  <Route path="requests" element={<RequestExplorer />} />
-                  <Route path="analytics" element={<Analytics />} />
-                  <Route path="reliability" element={<Reliability />} />
-                  <Route path="settings" element={<Settings />} />
-                  <Route path="docs" element={<Docs />} />
-                </Route>
-                <Route path="*" element={<Navigate to="/" replace />} />
-              </Routes>
-            </Suspense>
+            <Routes>
+              <Route
+                path="/"
+                element={
+                  <Suspense fallback={<PublicRouteFallback />}>
+                    <LazyPages.Landing />
+                  </Suspense>
+                }
+              />
+              <Route
+                path="/login"
+                element={
+                  <Suspense fallback={<PublicRouteFallback />}>
+                    <LazyPages.Auth />
+                  </Suspense>
+                }
+              />
+              <Route path="/app" element={<AppLayout />}>
+                <Route index element={<Navigate to="/app/overview" replace />} />
+                <Route path="overview" element={<LazyPages.Overview />} />
+                <Route path="providers" element={<LazyPages.Providers />} />
+                <Route path="models" element={<LazyPages.Models />} />
+                <Route path="keys" element={<LazyPages.Keys />} />
+                <Route path="requests" element={<LazyPages.RequestExplorer />} />
+                <Route path="analytics" element={<LazyPages.Analytics />} />
+                <Route path="reliability" element={<LazyPages.Reliability />} />
+                <Route path="settings" element={<LazyPages.Settings />} />
+                <Route path="docs" element={<LazyPages.Docs />} />
+              </Route>
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
             <VercelAnalytics />
             <SpeedInsights />
           </BrowserRouter>

@@ -53,13 +53,12 @@ class ModelRegistryService:
         Guarantees strict user isolation: only models associated with the user's
         credentials are returned, aggregating provider offerings under canonical identities.
         """
-        user_cred_ids = await self.get_user_credential_ids(db, user, provider=provider)
-        if not user_cred_ids:
-            return UnifiedModelListResponse(
-                total=0,
-                limit=limit,
-                offset=offset,
-                items=[],
+        user_cred_ids = select(ProviderCredential.id).where(
+            ProviderCredential.user_id == user.id
+        )
+        if provider:
+            user_cred_ids = user_cred_ids.where(
+                ProviderCredential.provider == provider.strip().lower()
             )
 
         # Base query joining UnifiedModel and ProviderModel
@@ -119,15 +118,20 @@ class ModelRegistryService:
                 )
             )
 
-        # Count total distinct matching canonical models and retrieve paginated IDs
+        # Retrieve the page and total distinct count in one round trip.
         subq = base_query.distinct().subquery()
-        count_stmt = select(func.count()).select_from(subq)
-        total_count = (await db.execute(count_stmt)).scalar() or 0
-
         distinct_ids_stmt = (
-            select(subq.c.id).order_by(subq.c.canonical_id).limit(limit).offset(offset)
+            select(
+                subq.c.id,
+                func.count().over().label("total_count"),
+            )
+            .order_by(subq.c.canonical_id)
+            .limit(limit)
+            .offset(offset)
         )
-        paged_ids = (await db.execute(distinct_ids_stmt)).scalars().all()
+        paged_rows = (await db.execute(distinct_ids_stmt)).all()
+        paged_ids = [row.id for row in paged_rows]
+        total_count = int(paged_rows[0].total_count) if paged_rows else 0
 
         if not paged_ids:
             return UnifiedModelListResponse(
@@ -137,31 +141,32 @@ class ModelRegistryService:
                 items=[],
             )
 
-        # Fetch canonical models for paged IDs
-        um_stmt = select(UnifiedModel).where(UnifiedModel.id.in_(paged_ids))
-        um_res = await db.execute(um_stmt)
-        raw_unified_models = um_res.scalars().all()
-
-        # Fetch provider offerings strictly scoped to user credentials and paged canonical models
-        pm_stmt = select(ProviderModel).where(
-            ProviderModel.unified_model_id.in_(paged_ids),
-            ProviderModel.credential_id.in_(user_cred_ids),
+        # Fetch canonical models and their user-scoped offerings together.
+        offerings_stmt = (
+            select(UnifiedModel, ProviderModel)
+            .join(ProviderModel, ProviderModel.unified_model_id == UnifiedModel.id)
+            .where(
+                UnifiedModel.id.in_(paged_ids),
+                ProviderModel.credential_id.in_(user_cred_ids),
+            )
         )
         if provider:
-            pm_stmt = pm_stmt.where(ProviderModel.provider == provider.strip().lower())
+            offerings_stmt = offerings_stmt.where(
+                ProviderModel.provider == provider.strip().lower()
+            )
         if availability_status and availability_status.lower() != "all":
-            pm_stmt = pm_stmt.where(
+            offerings_stmt = offerings_stmt.where(
                 ProviderModel.availability_status == availability_status.lower()
             )
-        pm_res = await db.execute(pm_stmt)
-        user_pms = pm_res.scalars().all()
+        offering_rows = (await db.execute(offerings_stmt)).all()
 
         pms_by_um: dict[uuid.UUID, list[ProviderModel]] = {}
-        for pm in user_pms:
+        um_map: dict[uuid.UUID, UnifiedModel] = {}
+        for um, pm in offering_rows:
+            um_map[um.id] = um
             pms_by_um.setdefault(pm.unified_model_id, []).append(pm)
 
         # Preserve the deterministic canonical_id pagination order
-        um_map = {um.id: um for um in raw_unified_models}
         ordered_unified_models = [um_map[uid] for uid in paged_ids if uid in um_map]
 
         # Build response items strictly using scoped user offerings

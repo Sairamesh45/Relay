@@ -10,6 +10,7 @@ from app.providers.exceptions import (
     ProviderUnavailableError,
     RateLimitError,
 )
+from app.schemas.chat import ChatCompletionRequest
 
 
 @pytest.mark.asyncio
@@ -114,25 +115,11 @@ async def test_openrouter_list_models_normalization() -> None:
         adapter = OpenRouterProvider(http_client=client)
         models = await adapter.list_models("sk-or-test")
 
-        assert len(models) == 2
+        # Platform policy filters out paid models and keeps only free-tier models
+        assert len(models) == 1
 
-        # 1. Paid text model
-        llama = models[0]
-        assert llama.id == "meta-llama/llama-3.3-70b-instruct"
-        assert llama.provider == "openrouter"
-        assert llama.name == "Meta: Llama 3.3 70B Instruct"
-        assert llama.context_window == 131072
-        assert llama.input_modalities == ["text"]
-        assert llama.output_modalities == ["text"]
-        assert llama.supports_tools is True
-        assert llama.supports_streaming is True
-        assert llama.pricing is not None
-        assert llama.pricing["is_free"] is False
-        assert llama.pricing["prompt"] == "0.0000004"
-        assert llama.pricing["completion"] == "0.0000016"
-
-        # 2. Free multimodal model
-        gemini = models[1]
+        # Free multimodal model
+        gemini = models[0]
         assert gemini.id == "google/gemini-2.0-flash-exp:free"
         assert gemini.context_window == 1048576
         assert "text" in gemini.input_modalities
@@ -188,3 +175,88 @@ async def test_openrouter_timeout() -> None:
         adapter = OpenRouterProvider(http_client=client)
         with pytest.raises(ProviderTimeoutError):
             await adapter.list_models("sk-or-test")
+
+
+@pytest.mark.asyncio
+async def test_openrouter_preserves_reasoning_when_visible_content_is_empty() -> None:
+    """Reasoning-only completions remain observable without changing visible content."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url).endswith("/chat/completions")
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-reasoning",
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning": "Internal reasoning trace",
+                        },
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 4,
+                    "completion_tokens": 8,
+                    "total_tokens": 12,
+                },
+            },
+        )
+
+    request = ChatCompletionRequest(
+        model="auto", messages=[{"role": "user", "content": "Hello"}]
+    )
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await OpenRouterProvider(http_client=client).create_chat_completion(
+            "sk-or-test", request, "test/reasoning-model"
+        )
+
+    message = response.choices[0].message
+    assert message.content == ""
+    assert message.reasoning_content == "Internal reasoning trace"
+    assert response.model_dump()["choices"][0]["message"] == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Internal reasoning trace",
+    }
+
+
+@pytest.mark.asyncio
+async def test_openrouter_stream_preserves_reasoning_content_delta() -> None:
+    """Streaming reasoning deltas serialize alongside, not as, visible content."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"id":"chunk-1","created":1,"choices":[{"index":0,'
+                '"delta":{"reasoning_content":"thinking"},"finish_reason":null}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    request = ChatCompletionRequest(
+        model="auto",
+        messages=[{"role": "user", "content": "Hello"}],
+        stream=True,
+    )
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        chunks = [
+            chunk
+            async for chunk in OpenRouterProvider(
+                http_client=client
+            ).stream_chat_completion("sk-or-test", request, "test/reasoning-model")
+        ]
+
+    assert len(chunks) == 1
+    delta = chunks[0].choices[0].delta
+    assert delta.content is None
+    assert delta.reasoning_content == "thinking"
+    assert '"reasoning_content":"thinking"' in chunks[0].model_dump_json()

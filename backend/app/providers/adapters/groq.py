@@ -318,6 +318,10 @@ class GroqProvider(BaseProvider):
                     message=ChatResponseMessage(
                         role=msg_data.get("role", "assistant"),
                         content=msg_data.get("content", ""),
+                        reasoning_content=(
+                            msg_data.get("reasoning_content")
+                            or msg_data.get("reasoning")
+                        ),
                     ),
                     finish_reason=c.get("finish_reason", "stop"),
                 )
@@ -378,6 +382,10 @@ class GroqProvider(BaseProvider):
                             delta=ChatChunkDelta(
                                 role=delta_data.get("role"),
                                 content=delta_data.get("content"),
+                                reasoning_content=(
+                                    delta_data.get("reasoning_content")
+                                    or delta_data.get("reasoning")
+                                ),
                             ),
                             finish_reason=c.get("finish_reason"),
                         )

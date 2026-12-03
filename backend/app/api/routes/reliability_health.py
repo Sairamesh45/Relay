@@ -123,39 +123,27 @@ async def list_credential_health(
     offset: int = Query(0, ge=0, description="Pagination offset"),
 ) -> CredentialHealthListResponse:
     """List credential health records for the current user."""
-    # Query credentials owned by current user
-    cred_query = select(ProviderCredential.id, ProviderCredential.provider).where(
-        ProviderCredential.user_id == current_user.id
+    # Join ownership, health data, and page count in one cross-region query.
+    health_query = (
+        select(
+            CredentialHealth,
+            ProviderCredential.provider.label("provider_name"),
+            func.count().over().label("total_count"),
+        )
+        .join(
+            ProviderCredential,
+            CredentialHealth.credential_id == ProviderCredential.id,
+        )
+        .where(ProviderCredential.user_id == current_user.id)
     )
     if provider:
-        cred_query = cred_query.where(
+        health_query = health_query.where(
             ProviderCredential.provider == provider.lower().strip()
         )
-
-    cred_res = await db.execute(cred_query)
-    cred_rows = cred_res.all()
-    user_cred_map = {row[0]: row[1] for row in cred_rows}
-
-    if not user_cred_map:
-        return CredentialHealthListResponse(
-            items=[], total=0, limit=limit, offset=offset
-        )
-
-    cred_ids = list(user_cred_map.keys())
-
-    # Build query on CredentialHealth
-    health_query = select(CredentialHealth).where(
-        CredentialHealth.credential_id.in_(cred_ids)
-    )
     if status:
         health_query = health_query.where(
             CredentialHealth.health_status == status.lower().strip()
         )
-
-    # Count total matching
-    count_query = select(func.count()).select_from(health_query.subquery())
-    total_res = await db.execute(count_query)
-    total = total_res.scalar_one() or 0
 
     # Paginate
     paged_query = (
@@ -164,16 +152,18 @@ async def list_credential_health(
         .offset(offset)
     )
     res = await db.execute(paged_query)
-    health_records = list(res.scalars().all())
+    health_rows = res.all()
+    total = int(health_rows[0].total_count) if health_rows else 0
 
     now = datetime.now(UTC)
     items: list[CredentialHealthResponse] = []
-    for h in health_records:
+    for row in health_rows:
+        h = row[0]
         items.append(
             CredentialHealthResponse(
                 id=h.id,
                 credential_id=h.credential_id,
-                provider=user_cred_map.get(h.credential_id, "unknown"),
+                provider=row.provider_name,
                 health_status=(
                     h.health_status.value
                     if hasattr(h.health_status, "value")

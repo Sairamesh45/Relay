@@ -68,8 +68,8 @@ class Settings(BaseSettings):
     RATE_LIMIT_REDIS_KEY_PREFIX: str = "relay:rate-limit"
 
     # Database Connection Pool Configuration
-    DB_POOL_SIZE: int = 20
-    DB_MAX_OVERFLOW: int = 40
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 5
     DB_POOL_TIMEOUT: float = 10.0
     DB_POOL_RECYCLE: int = 300
 
@@ -93,6 +93,11 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = "relay_dev_jwt_secret_key_change_in_production_32b_min"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    # Very short, process-local cache for verified dashboard identities. Every
+    # request still verifies the signed JWT; database account-state changes are
+    # therefore bounded by this TTL rather than the token lifetime.
+    AUTH_USER_CACHE_TTL_SECONDS: float = 5.0
+    AUTH_USER_CACHE_MAX_ENTRIES: int = 1024
     AUTH_COOKIE_SECURE: bool = False
     AUTH_COOKIE_SAMESITE: str = "lax"
     AUTH_COOKIE_DOMAIN: str | None = None
@@ -112,6 +117,9 @@ class Settings(BaseSettings):
         "uag_dev_hmac_secret_key_change_in_production_32b_min"
     )
     GATEWAY_RATE_LIMIT_RPM: int = 60
+    # Avoid a write/commit on every gateway request while retaining useful
+    # last-used telemetry. First use and uses after this interval are durable.
+    VIRTUAL_KEY_LAST_USED_WRITE_INTERVAL_SECONDS: int = 300
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

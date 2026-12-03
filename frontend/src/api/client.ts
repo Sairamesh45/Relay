@@ -94,6 +94,21 @@ export function clearCache(): void {
   inFlightRequests.clear();
 }
 
+/** Read an unexpired cached GET response synchronously for instant UI hydration. */
+export function getCachedResponse<T = any>(endpoint: string): T | undefined {
+  const normalizedEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  const cacheKey = `GET:${normalizedEndpoint}`;
+  const cached = apiCache.get(cacheKey);
+  if (!cached) return undefined;
+
+  if (Date.now() >= cached.expiresAt) {
+    apiCache.delete(cacheKey);
+    return undefined;
+  }
+
+  return cached.data as T;
+}
+
 let authToken: string | null = null;
 let devUserId: string | null = null;
 let devUserEmail: string | null = null;

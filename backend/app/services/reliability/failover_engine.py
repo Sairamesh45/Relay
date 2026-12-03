@@ -16,6 +16,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +25,7 @@ from app.core.gateway_errors import (
     openai_no_free_model_error,
     openai_provider_error,
 )
+from app.core.timing import RequestTimingContext, get_current_timing_context
 from app.models.routing_decision_log import RoutingDecisionLog
 from app.models.routing_policy import VirtualKeyRoutingPolicy
 from app.models.user import User
@@ -76,6 +78,19 @@ from app.services.routing.engine import RoutingEngine, get_routing_engine
 from app.services.routing.scoring import ScoredCandidate
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _measure_phase(
+    timing: RequestTimingContext | None, phase: str
+) -> AsyncGenerator[None, None]:
+    """Measure one non-overlapping gateway phase when request timing is active."""
+    if timing is None:
+        yield
+        return
+
+    async with timing.measure(phase):
+        yield
 
 
 class FailoverExecutionEngine:
@@ -259,6 +274,7 @@ class FailoverExecutionEngine:
         """Execute non-streaming chat completion with automatic 3-level failover."""
         effective_retry_policy = retry_policy or RetryPolicy()
         start_time = time.perf_counter()
+        timing = get_current_timing_context()
 
         trace = ExecutionTrace(request_id=request_id)
         self.retry_budget_enforcer.record_request()
@@ -267,7 +283,8 @@ class FailoverExecutionEngine:
         ctx = RoutingContext.from_request(
             user=user, key=key, policy=policy, request=request
         )
-        ranked = await self.routing_engine.get_ranked_candidates(db, ctx)
+        async with _measure_phase(timing, "route"):
+            ranked = await self.routing_engine.get_ranked_candidates(db, ctx)
 
         if not ranked:
             if policy.maximum_cost_per_request == 0:
@@ -417,20 +434,22 @@ class FailoverExecutionEngine:
 
             try:
                 # Decrypt credential
-                raw_key = await self.credential_pool.decrypt_credential(
-                    db=db, credential_id=cand.credential_id
-                )
+                async with _measure_phase(timing, "credential"):
+                    raw_key = await self.credential_pool.decrypt_credential(
+                        db=db, credential_id=cand.credential_id
+                    )
                 adapter = self.provider_manager.get_provider(cand.provider)
 
                 # Dispatch with timeout
-                response = await asyncio.wait_for(
-                    adapter.create_chat_completion(
-                        api_key=raw_key,
-                        request=request,
-                        provider_model_id=cand.provider_model_id,
-                    ),
-                    timeout=per_attempt_timeout,
-                )
+                async with _measure_phase(timing, "upstream"):
+                    response = await asyncio.wait_for(
+                        adapter.create_chat_completion(
+                            api_key=raw_key,
+                            request=request,
+                            provider_model_id=cand.provider_model_id,
+                        ),
+                        timeout=per_attempt_timeout,
+                    )
 
                 latency_ms = (time.perf_counter() - attempt_start) * 1000
                 record.finish(
@@ -441,106 +460,107 @@ class FailoverExecutionEngine:
 
                 # Success state updates
                 try:
-                    await self.health_service.record_success(
-                        db=db,
-                        credential_id=cand.credential_id,
-                        model_id=cand.provider_model_id,
-                    )
-                    await self.circuit_breaker.record_candidate_success(
-                        db=db,
-                        provider=cand.provider,
-                        credential_id=cand.credential_id,
-                        model_id=cand.provider_model_id,
-                    )
-
-                    # Emit failover succeeded event if attempt > 1
-                    if attempt_number > 1:
-                        await self.event_recorder.record_failover_succeeded(
+                    async with _measure_phase(timing, "persist"):
+                        await self.health_service.record_success(
+                            db=db,
+                            credential_id=cand.credential_id,
+                            model_id=cand.provider_model_id,
+                        )
+                        await self.circuit_breaker.record_candidate_success(
                             db=db,
                             provider=cand.provider,
-                            candidate={
-                                "provider": cand.provider,
-                                "model_id": cand.provider_model_id,
-                                "credential_id": str(cand.credential_id),
-                            },
-                            attempts=attempt_number,
-                            level=failover_level,
+                            credential_id=cand.credential_id,
+                            model_id=cand.provider_model_id,
                         )
 
-                    # Record gateway usage
-                    input_tokens = (
-                        response.usage.prompt_tokens if response.usage else None
-                    )
-                    output_tokens = (
-                        response.usage.completion_tokens if response.usage else None
-                    )
-                    total_tokens = (
-                        response.usage.total_tokens if response.usage else None
-                    )
+                        # Emit failover succeeded event if attempt > 1
+                        if attempt_number > 1:
+                            await self.event_recorder.record_failover_succeeded(
+                                db=db,
+                                provider=cand.provider,
+                                candidate={
+                                    "provider": cand.provider,
+                                    "model_id": cand.provider_model_id,
+                                    "credential_id": str(cand.credential_id),
+                                },
+                                attempts=attempt_number,
+                                level=failover_level,
+                            )
 
-                    await self.usage_service.record_request(
-                        db=db,
-                        user_id=user.id,
-                        virtual_api_key_id=key.id,
-                        provider_credential_id=cand.credential_id,
-                        provider=cand.provider,
-                        provider_model_id=cand.provider_model_id,
-                        gateway_model_id=cand.gateway_model_id,
-                        request_id=request_id,
-                        status="success",
-                        status_code=200,
-                        latency_ms=int((time.perf_counter() - start_time) * 1000),
-                        streaming=False,
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        total_tokens=total_tokens,
-                    )
+                        # Record gateway usage
+                        input_tokens = (
+                            response.usage.prompt_tokens if response.usage else None
+                        )
+                        output_tokens = (
+                            response.usage.completion_tokens if response.usage else None
+                        )
+                        total_tokens = (
+                            response.usage.total_tokens if response.usage else None
+                        )
 
-                    routing_mode = ctx.alias or (
-                        "explicit" if ctx.is_explicit else "auto"
-                    )
-                    cand_score_map = {
-                        (
-                            sc.candidate.provider,
-                            sc.candidate.provider_model_id,
-                            sc.candidate.credential_id,
-                        ): (
-                            sc.score_breakdown.to_dict()
-                            if hasattr(sc.score_breakdown, "to_dict")
-                            else sc.score_breakdown
+                        await self.usage_service.record_request(
+                            db=db,
+                            user_id=user.id,
+                            virtual_api_key_id=key.id,
+                            provider_credential_id=cand.credential_id,
+                            provider=cand.provider,
+                            provider_model_id=cand.provider_model_id,
+                            gateway_model_id=cand.gateway_model_id,
+                            request_id=request_id,
+                            status="success",
+                            status_code=200,
+                            latency_ms=int((time.perf_counter() - start_time) * 1000),
+                            streaming=False,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            total_tokens=total_tokens,
                         )
-                        for sc in ranked
-                        if getattr(sc, "score_breakdown", None)
-                    }
-                    candidate_score_breakdown = cand_score_map.get(
-                        (cand.provider, cand.provider_model_id, cand.credential_id),
-                        (
-                            ranked[0].score_breakdown.to_dict()
-                            if hasattr(ranked[0].score_breakdown, "to_dict")
-                            else ranked[0].score_breakdown
+
+                        routing_mode = ctx.alias or (
+                            "explicit" if ctx.is_explicit else "auto"
                         )
-                        if (ranked and getattr(ranked[0], "score_breakdown", None))
-                        else {},
-                    )
-                    decision_log = RoutingDecisionLog(
-                        request_id=request_id,
-                        user_id=user.id,
-                        virtual_api_key_id=key.id,
-                        routing_mode=routing_mode,
-                        routing_preset=policy.routing_preset,
-                        selected_provider=cand.provider,
-                        selected_model=cand.provider_model_id,
-                        selected_credential_id=cand.credential_id,
-                        candidate_count=len(ranked),
-                        selection_strategy=f"failover_level_{failover_level}",
-                        score_breakdown=candidate_score_breakdown,
-                        explanation=f"Selected candidate at failover level {failover_level} (attempt {attempt_number})",
-                        decision_latency_ms=round(
-                            (time.perf_counter() - start_time) * 1000, 2
-                        ),
-                    )
-                    db.add(decision_log)
-                    await db.commit()
+                        cand_score_map = {
+                            (
+                                sc.candidate.provider,
+                                sc.candidate.provider_model_id,
+                                sc.candidate.credential_id,
+                            ): (
+                                sc.score_breakdown.to_dict()
+                                if hasattr(sc.score_breakdown, "to_dict")
+                                else sc.score_breakdown
+                            )
+                            for sc in ranked
+                            if getattr(sc, "score_breakdown", None)
+                        }
+                        candidate_score_breakdown = cand_score_map.get(
+                            (cand.provider, cand.provider_model_id, cand.credential_id),
+                            (
+                                ranked[0].score_breakdown.to_dict()
+                                if hasattr(ranked[0].score_breakdown, "to_dict")
+                                else ranked[0].score_breakdown
+                            )
+                            if (ranked and getattr(ranked[0], "score_breakdown", None))
+                            else {},
+                        )
+                        decision_log = RoutingDecisionLog(
+                            request_id=request_id,
+                            user_id=user.id,
+                            virtual_api_key_id=key.id,
+                            routing_mode=routing_mode,
+                            routing_preset=policy.routing_preset,
+                            selected_provider=cand.provider,
+                            selected_model=cand.provider_model_id,
+                            selected_credential_id=cand.credential_id,
+                            candidate_count=len(ranked),
+                            selection_strategy=f"failover_level_{failover_level}",
+                            score_breakdown=candidate_score_breakdown,
+                            explanation=f"Selected candidate at failover level {failover_level} (attempt {attempt_number})",
+                            decision_latency_ms=round(
+                                (time.perf_counter() - start_time) * 1000, 2
+                            ),
+                        )
+                        db.add(decision_log)
+                        await db.commit()
                 except Exception as e:
                     logger.warning("Failed to record success state or audit log: %s", e)
 
@@ -568,18 +588,19 @@ class FailoverExecutionEngine:
                     error_message=last_error_summary,
                 )
 
-                await self.health_service.record_failure(
-                    db=db,
-                    credential_id=cand.credential_id,
-                    error=classified,
-                    model_id=cand.provider_model_id,
-                )
-                await self.circuit_breaker.record_candidate_failure(
-                    db=db,
-                    provider=cand.provider,
-                    credential_id=cand.credential_id,
-                    model_id=cand.provider_model_id,
-                )
+                async with _measure_phase(timing, "persist"):
+                    await self.health_service.record_failure(
+                        db=db,
+                        credential_id=cand.credential_id,
+                        error=classified,
+                        model_id=cand.provider_model_id,
+                    )
+                    await self.circuit_breaker.record_candidate_failure(
+                        db=db,
+                        provider=cand.provider,
+                        credential_id=cand.credential_id,
+                        model_id=cand.provider_model_id,
+                    )
 
             except Exception as exc:
                 latency_ms = (time.perf_counter() - attempt_start) * 1000
@@ -602,48 +623,50 @@ class FailoverExecutionEngine:
 
                 # State machine updates
                 try:
-                    await self.health_service.record_failure(
-                        db=db,
-                        credential_id=cand.credential_id,
-                        error=classified,
-                        model_id=cand.provider_model_id,
-                    )
-                    await self.circuit_breaker.record_candidate_failure(
-                        db=db,
-                        provider=cand.provider,
-                        credential_id=cand.credential_id,
-                        model_id=cand.provider_model_id,
-                        is_provider_wide=(
-                            classified.category == ErrorCategory.PROVIDER_UNAVAILABLE
-                        ),
-                    )
+                    async with _measure_phase(timing, "persist"):
+                        await self.health_service.record_failure(
+                            db=db,
+                            credential_id=cand.credential_id,
+                            error=classified,
+                            model_id=cand.provider_model_id,
+                        )
+                        await self.circuit_breaker.record_candidate_failure(
+                            db=db,
+                            provider=cand.provider,
+                            credential_id=cand.credential_id,
+                            model_id=cand.provider_model_id,
+                            is_provider_wide=(
+                                classified.category
+                                == ErrorCategory.PROVIDER_UNAVAILABLE
+                            ),
+                        )
 
-                    # Emit specific events
-                    if classified.category == ErrorCategory.RATE_LIMITED:
-                        await self.event_recorder.record_rate_limit(
-                            db=db,
-                            provider=cand.provider,
-                            credential_id=cand.credential_id,
-                            model_id=cand.provider_model_id,
-                            retry_after=classified.retry_after,
-                            details={"status_code": last_status_code},
-                        )
-                    elif classified.category == ErrorCategory.AUTHENTICATION_FAILED:
-                        await self.event_recorder.record_auth_failed(
-                            db=db,
-                            provider=cand.provider,
-                            credential_id=cand.credential_id,
-                            error_message=last_error_summary,
-                        )
-                    elif classified.category == ErrorCategory.PROVIDER_UNAVAILABLE:
-                        await self.event_recorder.record_provider_unavailable(
-                            db=db,
-                            provider=cand.provider,
-                            credential_id=cand.credential_id,
-                            model_id=cand.provider_model_id,
-                            status_code=last_status_code,
-                            error_message=last_error_summary,
-                        )
+                        # Emit specific events
+                        if classified.category == ErrorCategory.RATE_LIMITED:
+                            await self.event_recorder.record_rate_limit(
+                                db=db,
+                                provider=cand.provider,
+                                credential_id=cand.credential_id,
+                                model_id=cand.provider_model_id,
+                                retry_after=classified.retry_after,
+                                details={"status_code": last_status_code},
+                            )
+                        elif classified.category == ErrorCategory.AUTHENTICATION_FAILED:
+                            await self.event_recorder.record_auth_failed(
+                                db=db,
+                                provider=cand.provider,
+                                credential_id=cand.credential_id,
+                                error_message=last_error_summary,
+                            )
+                        elif classified.category == ErrorCategory.PROVIDER_UNAVAILABLE:
+                            await self.event_recorder.record_provider_unavailable(
+                                db=db,
+                                provider=cand.provider,
+                                credential_id=cand.credential_id,
+                                model_id=cand.provider_model_id,
+                                status_code=last_status_code,
+                                error_message=last_error_summary,
+                            )
                 except Exception as e:
                     logger.warning(
                         "Failed to record failure state or audit event: %s", e
@@ -690,7 +713,8 @@ class FailoverExecutionEngine:
                 )
                 sleep_duration = min(backoff, max(0.0, remaining_total - 0.5))
                 if sleep_duration > 0:
-                    await asyncio.sleep(sleep_duration)
+                    async with _measure_phase(timing, "retry_wait"):
+                        await asyncio.sleep(sleep_duration)
 
         # 4. Pipeline Exhaustion or Circuit Block
         trace.finish(final_status="failed")
@@ -701,39 +725,40 @@ class FailoverExecutionEngine:
                 status_code=503,
             )
 
-        if attempt_number > 1:
-            await self.event_recorder.record_failover_exhausted(
+        async with _measure_phase(timing, "persist"):
+            if attempt_number > 1:
+                await self.event_recorder.record_failover_exhausted(
+                    db=db,
+                    provider=last_cand.provider if last_cand else "unknown",
+                    total_attempts=attempt_number,
+                    reason=last_error_summary,
+                )
+
+            # Record error usage log
+            total_latency_ms = int((time.perf_counter() - start_time) * 1000)
+            cred_id = last_cand.credential_id if last_cand else uuid.uuid4()
+            prov = last_cand.provider if last_cand else "unknown"
+            p_model = last_cand.provider_model_id if last_cand else request.model
+            g_model = last_cand.gateway_model_id if last_cand else request.model
+
+            await self.usage_service.record_request(
                 db=db,
-                provider=last_cand.provider if last_cand else "unknown",
-                total_attempts=attempt_number,
-                reason=last_error_summary,
+                user_id=user.id,
+                virtual_api_key_id=key.id,
+                provider_credential_id=cred_id,
+                provider=prov,
+                provider_model_id=p_model,
+                gateway_model_id=g_model,
+                request_id=request_id,
+                status="error",
+                status_code=last_status_code,
+                latency_ms=total_latency_ms,
+                streaming=False,
+                error_code=last_classified_error.category.value
+                if last_classified_error
+                else "GATEWAY_ERROR",
+                error_summary=last_error_summary,
             )
-
-        # Record error usage log
-        total_latency_ms = int((time.perf_counter() - start_time) * 1000)
-        cred_id = last_cand.credential_id if last_cand else uuid.uuid4()
-        prov = last_cand.provider if last_cand else "unknown"
-        p_model = last_cand.provider_model_id if last_cand else request.model
-        g_model = last_cand.gateway_model_id if last_cand else request.model
-
-        await self.usage_service.record_request(
-            db=db,
-            user_id=user.id,
-            virtual_api_key_id=key.id,
-            provider_credential_id=cred_id,
-            provider=prov,
-            provider_model_id=p_model,
-            gateway_model_id=g_model,
-            request_id=request_id,
-            status="error",
-            status_code=last_status_code,
-            latency_ms=total_latency_ms,
-            streaming=False,
-            error_code=last_classified_error.category.value
-            if last_classified_error
-            else "GATEWAY_ERROR",
-            error_summary=last_error_summary,
-        )
 
         raise openai_provider_error(
             message=f"Upstream provider error: {last_error_summary}",
@@ -753,6 +778,7 @@ class FailoverExecutionEngine:
         """Execute streaming chat completion with pre-chunk failover and post-chunk terminal SSE semantics."""
         effective_retry_policy = retry_policy or RetryPolicy()
         start_time = time.perf_counter()
+        timing = get_current_timing_context()
 
         # Rate limiting check
         self.retry_budget_enforcer.record_request()
@@ -760,7 +786,8 @@ class FailoverExecutionEngine:
         ctx = RoutingContext.from_request(
             user=user, key=key, policy=policy, request=request
         )
-        ranked = await self.routing_engine.get_ranked_candidates(db, ctx)
+        async with _measure_phase(timing, "route"):
+            ranked = await self.routing_engine.get_ranked_candidates(db, ctx)
 
         if not ranked:
             if policy.maximum_cost_per_request == 0:
@@ -836,9 +863,10 @@ class FailoverExecutionEngine:
             usage_recorded = False
 
             try:
-                raw_key = await self.credential_pool.decrypt_credential(
-                    db=db, credential_id=cand.credential_id
-                )
+                async with _measure_phase(timing, "credential"):
+                    raw_key = await self.credential_pool.decrypt_credential(
+                        db=db, credential_id=cand.credential_id
+                    )
                 adapter = self.provider_manager.get_provider(cand.provider)
 
                 stream_generator = adapter.stream_chat_completion(
@@ -847,107 +875,128 @@ class FailoverExecutionEngine:
                     provider_model_id=cand.provider_model_id,
                 )
 
-                async for chunk in stream_generator:
-                    if not first_chunk_yielded:
-                        first_chunk_yielded = True
-                        # Chunk 1 yielded! Failover window is now CLOSED.
-                        if attempt_number > 1:
-                            await self.event_recorder.record_failover_succeeded(
-                                db=db,
-                                provider=cand.provider,
-                                candidate={
-                                    "provider": cand.provider,
-                                    "model_id": cand.provider_model_id,
-                                    "credential_id": str(cand.credential_id),
-                                },
-                                attempts=attempt_number,
-                                level=failover_level,
+                upstream_started = time.perf_counter()
+                first_upstream_chunk_at: float | None = None
+                try:
+                    async for chunk in stream_generator:
+                        if not first_chunk_yielded:
+                            first_upstream_chunk_at = time.perf_counter()
+                            if timing is not None:
+                                timing.record(
+                                    "upstream_ttfc",
+                                    (first_upstream_chunk_at - upstream_started) * 1000,
+                                )
+                            first_chunk_yielded = True
+                            # Chunk 1 yielded! Failover window is now CLOSED.
+                            if attempt_number > 1:
+                                await self.event_recorder.record_failover_succeeded(
+                                    db=db,
+                                    provider=cand.provider,
+                                    candidate={
+                                        "provider": cand.provider,
+                                        "model_id": cand.provider_model_id,
+                                        "credential_id": str(cand.credential_id),
+                                    },
+                                    attempts=attempt_number,
+                                    level=failover_level,
+                                )
+
+                        if chunk.usage:
+                            input_tokens = chunk.usage.prompt_tokens
+                            output_tokens = chunk.usage.completion_tokens
+                            total_tokens = chunk.usage.total_tokens
+
+                        yield f"data: {chunk.model_dump_json()}\n\n"
+                finally:
+                    upstream_finished = time.perf_counter()
+                    if timing is not None:
+                        timing.record(
+                            "upstream", (upstream_finished - upstream_started) * 1000
+                        )
+                        if first_upstream_chunk_at is not None:
+                            timing.record(
+                                "upstream_stream_tail",
+                                (upstream_finished - first_upstream_chunk_at) * 1000,
                             )
-
-                    if chunk.usage:
-                        input_tokens = chunk.usage.prompt_tokens
-                        output_tokens = chunk.usage.completion_tokens
-                        total_tokens = chunk.usage.total_tokens
-
-                    yield f"data: {chunk.model_dump_json()}\n\n"
 
                 # Success state updates
                 try:
-                    await self.health_service.record_success(
-                        db=db,
-                        credential_id=cand.credential_id,
-                        model_id=cand.provider_model_id,
-                    )
-                    await self.circuit_breaker.record_candidate_success(
-                        db=db,
-                        provider=cand.provider,
-                        credential_id=cand.credential_id,
-                        model_id=cand.provider_model_id,
-                    )
-
-                    await self.usage_service.record_request(
-                        db=db,
-                        user_id=user.id,
-                        virtual_api_key_id=key.id,
-                        provider_credential_id=cand.credential_id,
-                        provider=cand.provider,
-                        provider_model_id=cand.provider_model_id,
-                        gateway_model_id=cand.gateway_model_id,
-                        request_id=request_id,
-                        status="success",
-                        status_code=200,
-                        latency_ms=int((time.perf_counter() - start_time) * 1000),
-                        streaming=True,
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        total_tokens=total_tokens,
-                    )
-
-                    routing_mode = ctx.alias or (
-                        "explicit" if ctx.is_explicit else "auto"
-                    )
-                    cand_score_map = {
-                        (
-                            sc.candidate.provider,
-                            sc.candidate.provider_model_id,
-                            sc.candidate.credential_id,
-                        ): (
-                            sc.score_breakdown.to_dict()
-                            if hasattr(sc.score_breakdown, "to_dict")
-                            else sc.score_breakdown
+                    async with _measure_phase(timing, "persist"):
+                        await self.health_service.record_success(
+                            db=db,
+                            credential_id=cand.credential_id,
+                            model_id=cand.provider_model_id,
                         )
-                        for sc in ranked
-                        if getattr(sc, "score_breakdown", None)
-                    }
-                    candidate_score_breakdown = cand_score_map.get(
-                        (cand.provider, cand.provider_model_id, cand.credential_id),
-                        (
-                            ranked[0].score_breakdown.to_dict()
-                            if hasattr(ranked[0].score_breakdown, "to_dict")
-                            else ranked[0].score_breakdown
+                        await self.circuit_breaker.record_candidate_success(
+                            db=db,
+                            provider=cand.provider,
+                            credential_id=cand.credential_id,
+                            model_id=cand.provider_model_id,
                         )
-                        if (ranked and getattr(ranked[0], "score_breakdown", None))
-                        else {},
-                    )
-                    decision_log = RoutingDecisionLog(
-                        request_id=request_id,
-                        user_id=user.id,
-                        virtual_api_key_id=key.id,
-                        routing_mode=routing_mode,
-                        routing_preset=policy.routing_preset,
-                        selected_provider=cand.provider,
-                        selected_model=cand.provider_model_id,
-                        selected_credential_id=cand.credential_id,
-                        candidate_count=len(ranked),
-                        selection_strategy=f"failover_level_{failover_level}",
-                        score_breakdown=candidate_score_breakdown,
-                        explanation=f"Selected candidate at failover level {failover_level} (attempt {attempt_number})",
-                        decision_latency_ms=round(
-                            (time.perf_counter() - start_time) * 1000, 2
-                        ),
-                    )
-                    db.add(decision_log)
-                    await db.commit()
+
+                        await self.usage_service.record_request(
+                            db=db,
+                            user_id=user.id,
+                            virtual_api_key_id=key.id,
+                            provider_credential_id=cand.credential_id,
+                            provider=cand.provider,
+                            provider_model_id=cand.provider_model_id,
+                            gateway_model_id=cand.gateway_model_id,
+                            request_id=request_id,
+                            status="success",
+                            status_code=200,
+                            latency_ms=int((time.perf_counter() - start_time) * 1000),
+                            streaming=True,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            total_tokens=total_tokens,
+                        )
+
+                        routing_mode = ctx.alias or (
+                            "explicit" if ctx.is_explicit else "auto"
+                        )
+                        cand_score_map = {
+                            (
+                                sc.candidate.provider,
+                                sc.candidate.provider_model_id,
+                                sc.candidate.credential_id,
+                            ): (
+                                sc.score_breakdown.to_dict()
+                                if hasattr(sc.score_breakdown, "to_dict")
+                                else sc.score_breakdown
+                            )
+                            for sc in ranked
+                            if getattr(sc, "score_breakdown", None)
+                        }
+                        candidate_score_breakdown = cand_score_map.get(
+                            (cand.provider, cand.provider_model_id, cand.credential_id),
+                            (
+                                ranked[0].score_breakdown.to_dict()
+                                if hasattr(ranked[0].score_breakdown, "to_dict")
+                                else ranked[0].score_breakdown
+                            )
+                            if (ranked and getattr(ranked[0], "score_breakdown", None))
+                            else {},
+                        )
+                        decision_log = RoutingDecisionLog(
+                            request_id=request_id,
+                            user_id=user.id,
+                            virtual_api_key_id=key.id,
+                            routing_mode=routing_mode,
+                            routing_preset=policy.routing_preset,
+                            selected_provider=cand.provider,
+                            selected_model=cand.provider_model_id,
+                            selected_credential_id=cand.credential_id,
+                            candidate_count=len(ranked),
+                            selection_strategy=f"failover_level_{failover_level}",
+                            score_breakdown=candidate_score_breakdown,
+                            explanation=f"Selected candidate at failover level {failover_level} (attempt {attempt_number})",
+                            decision_latency_ms=round(
+                                (time.perf_counter() - start_time) * 1000, 2
+                            ),
+                        )
+                        db.add(decision_log)
+                        await db.commit()
                 except Exception as e:
                     logger.warning(
                         "Failed to record streaming success state or audit log: %s", e
@@ -980,21 +1029,23 @@ class FailoverExecutionEngine:
                 last_status_code = classified.status_code or 502
 
                 try:
-                    await self.health_service.record_failure(
-                        db=db,
-                        credential_id=cand.credential_id,
-                        error=classified,
-                        model_id=cand.provider_model_id,
-                    )
-                    await self.circuit_breaker.record_candidate_failure(
-                        db=db,
-                        provider=cand.provider,
-                        credential_id=cand.credential_id,
-                        model_id=cand.provider_model_id,
-                        is_provider_wide=(
-                            classified.category == ErrorCategory.PROVIDER_UNAVAILABLE
-                        ),
-                    )
+                    async with _measure_phase(timing, "persist"):
+                        await self.health_service.record_failure(
+                            db=db,
+                            credential_id=cand.credential_id,
+                            error=classified,
+                            model_id=cand.provider_model_id,
+                        )
+                        await self.circuit_breaker.record_candidate_failure(
+                            db=db,
+                            provider=cand.provider,
+                            credential_id=cand.credential_id,
+                            model_id=cand.provider_model_id,
+                            is_provider_wide=(
+                                classified.category
+                                == ErrorCategory.PROVIDER_UNAVAILABLE
+                            ),
+                        )
                 except Exception as e:
                     logger.warning("Failed to record streaming failure state: %s", e)
 
@@ -1018,25 +1069,28 @@ class FailoverExecutionEngine:
 
                     # Record partial stream audit log
                     try:
-                        await self.usage_service.record_request(
-                            db=db,
-                            user_id=user.id,
-                            virtual_api_key_id=key.id,
-                            provider_credential_id=cand.credential_id,
-                            provider=cand.provider,
-                            provider_model_id=cand.provider_model_id,
-                            gateway_model_id=cand.gateway_model_id,
-                            request_id=request_id,
-                            status="partial_error",
-                            status_code=last_status_code,
-                            latency_ms=int((time.perf_counter() - start_time) * 1000),
-                            streaming=True,
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            total_tokens=total_tokens,
-                            error_code="STREAM_INTERRUPTED",
-                            error_summary=last_error_summary,
-                        )
+                        async with _measure_phase(timing, "persist"):
+                            await self.usage_service.record_request(
+                                db=db,
+                                user_id=user.id,
+                                virtual_api_key_id=key.id,
+                                provider_credential_id=cand.credential_id,
+                                provider=cand.provider,
+                                provider_model_id=cand.provider_model_id,
+                                gateway_model_id=cand.gateway_model_id,
+                                request_id=request_id,
+                                status="partial_error",
+                                status_code=last_status_code,
+                                latency_ms=int(
+                                    (time.perf_counter() - start_time) * 1000
+                                ),
+                                streaming=True,
+                                input_tokens=input_tokens,
+                                output_tokens=output_tokens,
+                                total_tokens=total_tokens,
+                                error_code="STREAM_INTERRUPTED",
+                                error_summary=last_error_summary,
+                            )
                         usage_recorded = True
                     except Exception as e:
                         logger.warning(
@@ -1076,25 +1130,28 @@ class FailoverExecutionEngine:
 
                 if first_chunk_yielded and not usage_recorded:
                     try:
-                        await self.usage_service.record_request(
-                            db=db,
-                            user_id=user.id,
-                            virtual_api_key_id=key.id,
-                            provider_credential_id=cand.credential_id,
-                            provider=cand.provider,
-                            provider_model_id=cand.provider_model_id,
-                            gateway_model_id=cand.gateway_model_id,
-                            request_id=request_id,
-                            status="cancelled",
-                            status_code=499,
-                            latency_ms=int((time.perf_counter() - start_time) * 1000),
-                            streaming=True,
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            total_tokens=total_tokens,
-                            error_code="CLIENT_CANCELLED",
-                            error_summary="Client cancelled or disconnected mid-stream",
-                        )
+                        async with _measure_phase(timing, "persist"):
+                            await self.usage_service.record_request(
+                                db=db,
+                                user_id=user.id,
+                                virtual_api_key_id=key.id,
+                                provider_credential_id=cand.credential_id,
+                                provider=cand.provider,
+                                provider_model_id=cand.provider_model_id,
+                                gateway_model_id=cand.gateway_model_id,
+                                request_id=request_id,
+                                status="cancelled",
+                                status_code=499,
+                                latency_ms=int(
+                                    (time.perf_counter() - start_time) * 1000
+                                ),
+                                streaming=True,
+                                input_tokens=input_tokens,
+                                output_tokens=output_tokens,
+                                total_tokens=total_tokens,
+                                error_code="CLIENT_CANCELLED",
+                                error_summary="Client cancelled or disconnected mid-stream",
+                            )
                         usage_recorded = True
                     except Exception as e:
                         logger.warning(

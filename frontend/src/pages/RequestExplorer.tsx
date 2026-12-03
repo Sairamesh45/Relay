@@ -3,52 +3,67 @@ import { GlassCard } from '@/components/ui/GlassCard';
 import { RequestList } from '@/components/requests/RequestList';
 import { RequestDetail } from '@/components/requests/RequestDetail';
 import { RequestLogItem } from '@/types';
-import { api } from '@/api/client';
+import { api, getCachedResponse } from '@/api/client';
 import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 
 interface RequestExplorerProps {
   initialRequests?: RequestLogItem[];
 }
 
+const REQUESTS_ENDPOINT = '/usage/requests?limit=100';
+
+function transformRequestLogs(res: any): RequestLogItem[] {
+  if (!res || !Array.isArray(res.logs)) return [];
+
+  return res.logs.map((log: any, idx: number) => {
+    const isError = log.status === 'error' || (log.status_code && log.status_code >= 400);
+    return {
+      id: log.id || `req-${idx}`,
+      timestamp: log.created_at
+        ? new Date(log.created_at).toLocaleTimeString([], { hour12: false })
+        : '',
+      keyName: log.virtual_api_key_name || (log.virtual_api_key_id ? `key-${String(log.virtual_api_key_id).slice(0, 6)}` : 'Direct'),
+      modelServed: log.gateway_model_id || log.provider_model_id || 'Unknown',
+      latencyFormatted: `${log.latency_ms ?? 0} ms`,
+      inputTokens: log.input_tokens,
+      outputTokens: log.output_tokens,
+      statusCode: log.status_code,
+      isRejected: isError,
+      outcomeText: isError
+        ? `Rejected: ${log.error_summary || 'Error'}`
+        : `Served by ${log.provider || 'Gateway'} ${log.provider_model_id || ''} in ${log.latency_ms ?? 0} ms`,
+      candidates: [],
+    };
+  });
+}
+
 export const RequestExplorer: React.FC<RequestExplorerProps> = ({ initialRequests }) => {
-  const [requests, setRequests] = useState<RequestLogItem[]>(initialRequests || []);
+  const cachedResponseRef = useRef<any>(
+    initialRequests ? undefined : getCachedResponse(REQUESTS_ENDPOINT)
+  );
+  const cachedRequestsRef = useRef<RequestLogItem[]>(transformRequestLogs(cachedResponseRef.current));
+  const hasInitialData = Boolean(initialRequests || cachedResponseRef.current);
+  const [requests, setRequests] = useState<RequestLogItem[]>(initialRequests || cachedRequestsRef.current);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'rejected'>('all');
-  const [isLoading, setIsLoading] = useState(!initialRequests);
+  const [isLoading, setIsLoading] = useState(!hasInitialData);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date>(new Date());
   const isMountedRef = useRef(true);
+  const refreshInFlightRef = useRef(false);
 
-  const loadRequests = useCallback(async (silent = false) => {
+  const loadRequests = useCallback(async (silent = false, forceRefresh = true) => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     if (!silent) {
       setIsRefreshing(true);
     }
     try {
-      const res = await api.usage.requests({ limit: 100 }, true);
+      const res = await api.usage.requests({ limit: 100 }, forceRefresh);
       if (isMountedRef.current && res && Array.isArray(res.logs)) {
-        const transformed: RequestLogItem[] = res.logs.map((log: any, idx: number) => {
-          const isError = log.status === 'error' || (log.status_code && log.status_code >= 400);
-          return {
-            id: log.id || `req-${idx}`,
-            timestamp: log.created_at
-              ? new Date(log.created_at).toLocaleTimeString([], { hour12: false })
-              : '',
-            keyName: log.virtual_api_key_name || (log.virtual_api_key_id ? `key-${String(log.virtual_api_key_id).slice(0, 6)}` : 'Direct'),
-            modelServed: log.gateway_model_id || log.provider_model_id || 'Unknown',
-            latencyFormatted: `${log.latency_ms ?? 0} ms`,
-            inputTokens: log.input_tokens,
-            outputTokens: log.output_tokens,
-            statusCode: log.status_code,
-            isRejected: isError,
-            outcomeText: isError
-              ? `Rejected: ${log.error_summary || 'Error'}`
-              : `Served by ${log.provider || 'Gateway'} ${log.provider_model_id || ''} in ${log.latency_ms ?? 0} ms`,
-            candidates: [],
-          };
-        });
-        setRequests(transformed);
+        setRequests(transformRequestLogs(res));
         setLastRefreshedAt(new Date());
         setLoadError(false);
       } else if (isMountedRef.current) {
@@ -57,6 +72,7 @@ export const RequestExplorer: React.FC<RequestExplorerProps> = ({ initialRequest
     } catch {
       if (isMountedRef.current) setLoadError(true);
     } finally {
+      refreshInFlightRef.current = false;
       if (isMountedRef.current) {
         setIsLoading(false);
         setIsRefreshing(false);
@@ -66,12 +82,14 @@ export const RequestExplorer: React.FC<RequestExplorerProps> = ({ initialRequest
 
   useEffect(() => {
     isMountedRef.current = true;
-    if (initialRequests) return;
-    loadRequests(false);
+    if (!initialRequests) {
+      // Hydrate from the cache synchronously, then refresh without blanking content.
+      loadRequests(hasInitialData, hasInitialData);
+    }
     return () => {
       isMountedRef.current = false;
     };
-  }, [initialRequests, loadRequests]);
+  }, [initialRequests, loadRequests, hasInitialData]);
 
   // Auto-polling with visibility awareness (10s cadence)
   useVisibilityInterval(
