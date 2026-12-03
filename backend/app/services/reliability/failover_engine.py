@@ -552,17 +552,18 @@ class FailoverExecutionEngine:
                 except Exception as e:
                     logger.warning("Failed to record success state or audit log: %s", e)
 
-                bg_task = asyncio.create_task(
-                    self._record_success_telemetry_bg(
-                        provider=cand.provider,
-                        credential_id=cand.credential_id,
-                        provider_model_id=cand.provider_model_id,
-                        attempt_number=attempt_number,
-                        failover_level=failover_level,
+                if len(_BG_TELEMETRY_TASKS) < 256:
+                    bg_task = asyncio.create_task(
+                        self._record_success_telemetry_bg(
+                            provider=cand.provider,
+                            credential_id=cand.credential_id,
+                            provider_model_id=cand.provider_model_id,
+                            attempt_number=attempt_number,
+                            failover_level=failover_level,
+                        )
                     )
-                )
-                _BG_TELEMETRY_TASKS.add(bg_task)
-                bg_task.add_done_callback(_BG_TELEMETRY_TASKS.discard)
+                    _BG_TELEMETRY_TASKS.add(bg_task)
+                    bg_task.add_done_callback(_BG_TELEMETRY_TASKS.discard)
 
                 trace.finish(
                     final_status="success",

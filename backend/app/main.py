@@ -31,6 +31,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # 2. Shutdown
     logger.info("Initiating graceful shutdown for %s...", settings.APP_NAME)
+    from app.services.reliability.failover_engine import drain_background_telemetry
+
+    await drain_background_telemetry(timeout=5.0)
     await get_provider_manager().close()
     await redis_manager.close()
     await close_db_engine()
