@@ -603,7 +603,10 @@ class FailoverExecutionEngine:
                         model_id=cand.provider_model_id,
                     )
 
-            except Exception as exc:
+                        if decision_log_data is not None:
+                        bg_db.add(RoutingDecisionLog(**decision_log_data))
+                        await bg_db.commit()
+        except Exception as exc:
                 latency_ms = (time.perf_counter() - attempt_start) * 1000
                 classified = classify_provider_error(
                     error=exc,
@@ -774,6 +777,7 @@ class FailoverExecutionEngine:
         provider_model_id: str,
         attempt_number: int,
         failover_level: int,
+        decision_log_data: dict[str, Any] | None = None,
     ) -> None:
         """Persist non-critical health, circuit-breaker, and failover telemetry off the critical path."""
         try:
@@ -805,6 +809,9 @@ class FailoverExecutionEngine:
                             attempts=attempt_number,
                             level=failover_level,
                         )
+                    if decision_log_data is not None:
+                        bg_db.add(RoutingDecisionLog(**decision_log_data))
+                        await bg_db.commit()
         except Exception as exc:
             logger.debug("Background success telemetry failed: %s", exc)
 
@@ -1061,7 +1068,10 @@ class FailoverExecutionEngine:
                 )
                 raise
 
-            except Exception as exc:
+                        if decision_log_data is not None:
+                        bg_db.add(RoutingDecisionLog(**decision_log_data))
+                        await bg_db.commit()
+        except Exception as exc:
                 classified = classify_provider_error(
                     error=exc,
                     provider=cand.provider,
