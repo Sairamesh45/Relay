@@ -458,36 +458,11 @@ class FailoverExecutionEngine:
                     status_code=200,
                 )
 
-                # Success state updates
+                # Success state updates: keep durable usage accounting synchronous,
+                # and offload non-critical health/circuit-breaker/event telemetry
+                # to a background task with its own DB session.
                 try:
                     async with _measure_phase(timing, "persist"):
-                        await self.health_service.record_success(
-                            db=db,
-                            credential_id=cand.credential_id,
-                            model_id=cand.provider_model_id,
-                        )
-                        await self.circuit_breaker.record_candidate_success(
-                            db=db,
-                            provider=cand.provider,
-                            credential_id=cand.credential_id,
-                            model_id=cand.provider_model_id,
-                        )
-
-                        # Emit failover succeeded event if attempt > 1
-                        if attempt_number > 1:
-                            await self.event_recorder.record_failover_succeeded(
-                                db=db,
-                                provider=cand.provider,
-                                candidate={
-                                    "provider": cand.provider,
-                                    "model_id": cand.provider_model_id,
-                                    "credential_id": str(cand.credential_id),
-                                },
-                                attempts=attempt_number,
-                                level=failover_level,
-                            )
-
-                        # Record gateway usage
                         input_tokens = (
                             response.usage.prompt_tokens if response.usage else None
                         )

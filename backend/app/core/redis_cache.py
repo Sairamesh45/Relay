@@ -35,3 +35,17 @@ async def set_cached_json(key: str, value: Any, ttl_seconds: int) -> None:
         await redis.set(key, json.dumps(value, default=str), ex=ttl_seconds)
     except Exception as exc:
         logger.debug("Redis cache set failed for %s: %s", key, exc)
+
+
+async def delete_cached_keys(*keys: str) -> None:
+    """Delete one or more cache keys from Redis (fail-open)."""
+    clean_keys = [k for k in keys if k]
+    if not clean_keys:
+        return
+    try:
+        redis = await get_redis()
+        if redis is None:
+            return
+        await redis.delete(*clean_keys)
+    except Exception as exc:
+        logger.debug("Redis cache delete failed for %s: %s", clean_keys, exc)

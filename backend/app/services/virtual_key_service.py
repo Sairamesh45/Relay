@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.config import get_settings
+from app.core.redis_cache import delete_cached_keys, get_cached_json, set_cached_json
 from app.core.timing import get_current_timing_context
 from app.models.routing_policy import VirtualKeyRoutingPolicy
 from app.models.user import User
@@ -172,6 +173,7 @@ class VirtualKeyService:
             key.revoked_at = now
             await db.commit()
             await db.refresh(key)
+        await delete_cached_keys(f"relay:cache:vkey:{key.key_hash}")
         return key
 
     async def rotate_key(
@@ -182,6 +184,7 @@ class VirtualKeyService:
     ) -> tuple[VirtualAPIKey, str]:
         """Rotate key secret entropy while maintaining key configuration and identity."""
         key = await self.get_key(db, user, key_id)
+        old_hash = key.key_hash
 
         new_raw_key = self._generate_raw_key()
         key.key_prefix = new_raw_key[: self.PREFIX_LENGTH]
@@ -192,6 +195,7 @@ class VirtualKeyService:
 
         await db.commit()
         await db.refresh(key)
+        await delete_cached_keys(f"relay:cache:vkey:{old_hash}")
         return key, new_raw_key
 
     async def authenticate_key(
@@ -222,6 +226,73 @@ class VirtualKeyService:
             raise InvalidVirtualKeyError("Invalid API key format.")
 
         computed_hash = self.hash_key(clean_key)
+        cache_key = f"relay:cache:vkey:{computed_hash}"
+        cached = await get_cached_json(cache_key)
+        if cached is not None:
+            try:
+                user_data = cached["user"]
+                key_data = cached["key"]
+                policy_data = cached.get("routing_policy")
+                user_obj = User(
+                    id=uuid.UUID(user_data["id"]),
+                    email=user_data["email"],
+                    is_active=user_data["is_active"],
+                    oauth_provider=user_data.get("oauth_provider"),
+                    oauth_sub=user_data.get("oauth_sub"),
+                    full_name=user_data.get("full_name"),
+                    avatar_url=user_data.get("avatar_url"),
+                )
+                key_obj = VirtualAPIKey(
+                    id=uuid.UUID(key_data["id"]),
+                    user_id=uuid.UUID(key_data["user_id"]),
+                    name=key_data["name"],
+                    key_prefix=key_data["key_prefix"],
+                    key_hash=key_data["key_hash"],
+                    permissions=key_data.get("permissions") or {},
+                    is_active=key_data["is_active"],
+                    last_used_at=(
+                        datetime.fromisoformat(key_data["last_used_at"])
+                        if key_data.get("last_used_at")
+                        else None
+                    ),
+                    expires_at=(
+                        datetime.fromisoformat(key_data["expires_at"])
+                        if key_data.get("expires_at")
+                        else None
+                    ),
+                    revoked_at=(
+                        datetime.fromisoformat(key_data["revoked_at"])
+                        if key_data.get("revoked_at")
+                        else None
+                    ),
+                )
+                key_obj.user = user_obj
+                if policy_data is not None:
+                    key_obj.routing_policy = VirtualKeyRoutingPolicy(
+                        id=uuid.UUID(policy_data["id"]),
+                        virtual_key_id=uuid.UUID(policy_data["virtual_key_id"]),
+                        strategy=policy_data["strategy"],
+                        allowed_models=policy_data.get("allowed_models"),
+                        allowed_providers=policy_data.get("allowed_providers"),
+                        max_cost_per_request=policy_data.get("max_cost_per_request"),
+                        preferred_provider=policy_data.get("preferred_provider"),
+                        fallback_enabled=policy_data.get("fallback_enabled", True),
+                    )
+                else:
+                    key_obj.routing_policy = None
+
+                if (
+                    hmac.compare_digest(key_obj.key_hash, computed_hash)
+                    and key_obj.is_active
+                    and key_obj.revoked_at is None
+                    and user_obj.is_active
+                    and (key_obj.expires_at is None or key_obj.expires_at >= datetime.now(UTC))
+                ):
+                    if timing:
+                        timing.record("auth_cache", 0.01)
+                    return key_obj, user_obj
+            except Exception:
+                pass
 
         # Lookup key by hash with joined user and routing policy in 1 SQL query
         stmt = (
@@ -269,6 +340,52 @@ class VirtualKeyService:
                     await db.commit()
             else:
                 await db.commit()
+
+        await set_cached_json(
+            cache_key,
+            {
+                "key": {
+                    "id": str(key.id),
+                    "user_id": str(key.user_id),
+                    "name": key.name,
+                    "key_prefix": key.key_prefix,
+                    "key_hash": key.key_hash,
+                    "permissions": key.permissions,
+                    "is_active": key.is_active,
+                    "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
+                    "expires_at": key.expires_at.isoformat() if key.expires_at else None,
+                    "revoked_at": key.revoked_at.isoformat() if key.revoked_at else None,
+                },
+                "user": {
+                    "id": str(key.user.id),
+                    "email": key.user.email,
+                    "is_active": key.user.is_active,
+                    "oauth_provider": key.user.oauth_provider,
+                    "oauth_sub": key.user.oauth_sub,
+                    "full_name": key.user.full_name,
+                    "avatar_url": key.user.avatar_url,
+                },
+                "routing_policy": (
+                    {
+                        "id": str(key.routing_policy.id),
+                        "virtual_key_id": str(key.routing_policy.virtual_key_id),
+                        "strategy": key.routing_policy.strategy,
+                        "allowed_models": key.routing_policy.allowed_models,
+                        "allowed_providers": key.routing_policy.allowed_providers,
+                        "max_cost_per_request": (
+                            str(key.routing_policy.max_cost_per_request)
+                            if key.routing_policy.max_cost_per_request is not None
+                            else None
+                        ),
+                        "preferred_provider": key.routing_policy.preferred_provider,
+                        "fallback_enabled": key.routing_policy.fallback_enabled,
+                    }
+                    if key.routing_policy is not None
+                    else None
+                ),
+            },
+            ttl_seconds=30,
+        )
 
         return key, key.user
 
