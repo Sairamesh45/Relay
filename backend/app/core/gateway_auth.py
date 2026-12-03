@@ -6,8 +6,6 @@ from typing import Annotated
 from fastapi import Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-logger = logging.getLogger("unified_ai_gateway.gateway_auth")
-
 from app.core.gateway_errors import openai_auth_error
 from app.db.session import get_db
 from app.models.user import User
@@ -19,6 +17,8 @@ from app.services.virtual_key_service import (
     VirtualKeyService,
     get_virtual_key_service,
 )
+
+logger = logging.getLogger("unified_ai_gateway.gateway_auth")
 
 
 class AuthenticatedGatewayContext:

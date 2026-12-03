@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.models.routing_policy import VirtualKeyRoutingPolicy
-
 from app.models.user import User
 from app.models.virtual_api_key import VirtualAPIKey
 from app.services.virtual_key_service import (
@@ -200,12 +199,18 @@ async def test_vkey_cache_invalidated_on_revoke_and_rotate():
 
     with patch("app.services.virtual_key_service.delete_cached_keys", new=AsyncMock()) as mock_del:
         await svc.revoke_key(mock_db, user, key.id)
-        mock_del.assert_called_once_with(f"relay:cache:vkey:{key.key_hash}")
+        mock_del.assert_called_once_with(
+            f"relay:cache:vkey:v2:{key.key_hash}",
+            f"relay:cache:vkey:{key.key_hash}",
+        )
 
     old_hash = key.key_hash
     with patch("app.services.virtual_key_service.delete_cached_keys", new=AsyncMock()) as mock_del:
         await svc.rotate_key(mock_db, user, key.id)
-        mock_del.assert_called_once_with(f"relay:cache:vkey:{old_hash}")
+        mock_del.assert_called_once_with(
+            f"relay:cache:vkey:v2:{old_hash}",
+            f"relay:cache:vkey:{old_hash}",
+        )
 
 
 @pytest.mark.asyncio
