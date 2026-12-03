@@ -1,9 +1,12 @@
 """Gateway authentication dependency authenticating virtual API keys for public OpenAI-compatible endpoints."""
 
+import logging
 from typing import Annotated
 
-from fastapi import Depends, Header
+from fastapi import Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger("unified_ai_gateway.gateway_auth")
 
 from app.core.gateway_errors import openai_auth_error
 from app.db.session import get_db
@@ -67,6 +70,11 @@ async def get_gateway_context(
     except InvalidVirtualKeyError as exc:
         raise openai_auth_error(exc.message, code="invalid_api_key") from exc
     except Exception as exc:
-        raise openai_auth_error(
-            "API key authentication failed.", code="invalid_api_key"
+        logger.exception(
+            "Unexpected internal error during gateway API key authentication (%s)",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Internal authentication service error.",
         ) from exc

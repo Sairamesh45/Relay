@@ -173,7 +173,10 @@ class VirtualKeyService:
             key.revoked_at = now
             await db.commit()
             await db.refresh(key)
-        await delete_cached_keys(f"relay:cache:vkey:{key.key_hash}")
+        await delete_cached_keys(
+            f"relay:cache:vkey:v2:{key.key_hash}",
+            f"relay:cache:vkey:{key.key_hash}",
+        )
         return key
 
     async def rotate_key(
@@ -195,7 +198,10 @@ class VirtualKeyService:
 
         await db.commit()
         await db.refresh(key)
-        await delete_cached_keys(f"relay:cache:vkey:{old_hash}")
+        await delete_cached_keys(
+            f"relay:cache:vkey:v2:{old_hash}",
+            f"relay:cache:vkey:{old_hash}",
+        )
         return key, new_raw_key
 
     async def authenticate_key(
@@ -226,7 +232,7 @@ class VirtualKeyService:
             raise InvalidVirtualKeyError("Invalid API key format.")
 
         computed_hash = self.hash_key(clean_key)
-        cache_key = f"relay:cache:vkey:{computed_hash}"
+        cache_key = f"relay:cache:vkey:v2:{computed_hash}"
         cached = await get_cached_json(cache_key)
         if cached is not None:
             try:
@@ -270,13 +276,45 @@ class VirtualKeyService:
                 if policy_data is not None:
                     key_obj.routing_policy = VirtualKeyRoutingPolicy(
                         id=uuid.UUID(policy_data["id"]),
-                        virtual_key_id=uuid.UUID(policy_data["virtual_key_id"]),
-                        strategy=policy_data["strategy"],
-                        allowed_models=policy_data.get("allowed_models"),
+                        virtual_api_key_id=uuid.UUID(policy_data["virtual_api_key_id"]),
+                        user_id=uuid.UUID(policy_data["user_id"]),
+                        routing_mode=policy_data["routing_mode"],
+                        routing_preset=policy_data["routing_preset"],
+                        quality_weight=Decimal(policy_data["quality_weight"]),
+                        speed_weight=Decimal(policy_data["speed_weight"]),
+                        availability_weight=Decimal(policy_data["availability_weight"]),
+                        cost_weight=Decimal(policy_data["cost_weight"]),
+                        model_access_profile=policy_data["model_access_profile"],
+                        required_capabilities=policy_data.get("required_capabilities"),
                         allowed_providers=policy_data.get("allowed_providers"),
-                        max_cost_per_request=policy_data.get("max_cost_per_request"),
+                        excluded_providers=policy_data.get("excluded_providers"),
+                        allowed_models=policy_data.get("allowed_models"),
+                        excluded_models=policy_data.get("excluded_models"),
                         preferred_provider=policy_data.get("preferred_provider"),
-                        fallback_enabled=policy_data.get("fallback_enabled", True),
+                        preferred_credential_id=(
+                            uuid.UUID(policy_data["preferred_credential_id"])
+                            if policy_data.get("preferred_credential_id")
+                            else None
+                        ),
+                        minimum_context_window=policy_data.get("minimum_context_window"),
+                        maximum_cost_per_request=(
+                            Decimal(policy_data["maximum_cost_per_request"])
+                            if policy_data.get("maximum_cost_per_request") is not None
+                            else None
+                        ),
+                        credential_selection_strategy=policy_data[
+                            "credential_selection_strategy"
+                        ],
+                        created_at=(
+                            datetime.fromisoformat(policy_data["created_at"])
+                            if policy_data.get("created_at")
+                            else None
+                        ),
+                        updated_at=(
+                            datetime.fromisoformat(policy_data["updated_at"])
+                            if policy_data.get("updated_at")
+                            else None
+                        ),
                     )
                 else:
                     key_obj.routing_policy = None
@@ -341,51 +379,74 @@ class VirtualKeyService:
             else:
                 await db.commit()
 
-        await set_cached_json(
-            cache_key,
-            {
-                "key": {
-                    "id": str(key.id),
-                    "user_id": str(key.user_id),
-                    "name": key.name,
-                    "key_prefix": key.key_prefix,
-                    "key_hash": key.key_hash,
-                    "permissions": key.permissions,
-                    "is_active": key.is_active,
-                    "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
-                    "expires_at": key.expires_at.isoformat() if key.expires_at else None,
-                    "revoked_at": key.revoked_at.isoformat() if key.revoked_at else None,
+        try:
+            policy = key.routing_policy
+            await set_cached_json(
+                cache_key,
+                {
+                    "v": 2,
+                    "key": {
+                        "id": str(key.id),
+                        "user_id": str(key.user_id),
+                        "name": key.name,
+                        "key_prefix": key.key_prefix,
+                        "key_hash": key.key_hash,
+                        "permissions": key.permissions,
+                        "is_active": key.is_active,
+                        "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
+                        "expires_at": key.expires_at.isoformat() if key.expires_at else None,
+                        "revoked_at": key.revoked_at.isoformat() if key.revoked_at else None,
+                    },
+                    "user": {
+                        "id": str(key.user.id),
+                        "email": key.user.email,
+                        "is_active": key.user.is_active,
+                        "oauth_provider": key.user.oauth_provider,
+                        "oauth_sub": key.user.oauth_sub,
+                        "full_name": key.user.full_name,
+                        "avatar_url": key.user.avatar_url,
+                    },
+                    "routing_policy": (
+                        {
+                            "id": str(policy.id),
+                            "virtual_api_key_id": str(policy.virtual_api_key_id),
+                            "user_id": str(policy.user_id),
+                            "routing_mode": policy.routing_mode,
+                            "routing_preset": policy.routing_preset,
+                            "quality_weight": str(policy.quality_weight),
+                            "speed_weight": str(policy.speed_weight),
+                            "availability_weight": str(policy.availability_weight),
+                            "cost_weight": str(policy.cost_weight),
+                            "model_access_profile": policy.model_access_profile,
+                            "required_capabilities": policy.required_capabilities,
+                            "allowed_providers": policy.allowed_providers,
+                            "excluded_providers": policy.excluded_providers,
+                            "allowed_models": policy.allowed_models,
+                            "excluded_models": policy.excluded_models,
+                            "preferred_provider": policy.preferred_provider,
+                            "preferred_credential_id": (
+                                str(policy.preferred_credential_id)
+                                if policy.preferred_credential_id
+                                else None
+                            ),
+                            "minimum_context_window": policy.minimum_context_window,
+                            "maximum_cost_per_request": (
+                                str(policy.maximum_cost_per_request)
+                                if policy.maximum_cost_per_request is not None
+                                else None
+                            ),
+                            "credential_selection_strategy": policy.credential_selection_strategy,
+                            "created_at": policy.created_at.isoformat() if policy.created_at else None,
+                            "updated_at": policy.updated_at.isoformat() if policy.updated_at else None,
+                        }
+                        if policy is not None
+                        else None
+                    ),
                 },
-                "user": {
-                    "id": str(key.user.id),
-                    "email": key.user.email,
-                    "is_active": key.user.is_active,
-                    "oauth_provider": key.user.oauth_provider,
-                    "oauth_sub": key.user.oauth_sub,
-                    "full_name": key.user.full_name,
-                    "avatar_url": key.user.avatar_url,
-                },
-                "routing_policy": (
-                    {
-                        "id": str(key.routing_policy.id),
-                        "virtual_key_id": str(key.routing_policy.virtual_key_id),
-                        "strategy": key.routing_policy.strategy,
-                        "allowed_models": key.routing_policy.allowed_models,
-                        "allowed_providers": key.routing_policy.allowed_providers,
-                        "max_cost_per_request": (
-                            str(key.routing_policy.max_cost_per_request)
-                            if key.routing_policy.max_cost_per_request is not None
-                            else None
-                        ),
-                        "preferred_provider": key.routing_policy.preferred_provider,
-                        "fallback_enabled": key.routing_policy.fallback_enabled,
-                    }
-                    if key.routing_policy is not None
-                    else None
-                ),
-            },
-            ttl_seconds=30,
-        )
+                ttl_seconds=30,
+            )
+        except Exception:
+            pass
 
         return key, key.user
 
