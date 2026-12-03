@@ -3,6 +3,7 @@
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.gateway_errors import (
     openai_model_not_found_error,
 )
+from app.core.redis_cache import get_cached_json, set_cached_json
 from app.models.routing_decision_log import RoutingDecisionLog
 from app.models.routing_policy import VirtualKeyRoutingPolicy
 from app.models.user import User
@@ -116,6 +118,75 @@ class RoutingEngine:
         ctx: CandidateDiscoveryContext,
     ) -> list[ScoredCandidate]:
         """Discovers eligible candidates, scores them, and returns full ranked list without side effects."""
+        cache_key = (
+            f"relay:cache:route:v1:{ctx.user.id}:{ctx.key.id}:{ctx.requested_model}:"
+            f"{int(ctx.requires_tools)}:{int(ctx.requires_vision)}:"
+            f"{int(ctx.requires_streaming)}:{int(ctx.requires_structured_output)}"
+        )
+        cached = await get_cached_json(cache_key)
+        if isinstance(cached, list):
+            try:
+                from app.services.routing.candidates import Candidate
+                from app.services.routing.scoring import ScoreBreakdown, ScoredCandidate
+
+                restored: list[ScoredCandidate] = []
+                for item in cached:
+                    c = item["candidate"]
+                    sb = item["score_breakdown"]
+                    cand = Candidate(
+                        provider=c["provider"],
+                        provider_model_id=c["provider_model_id"],
+                        gateway_model_id=c["gateway_model_id"],
+                        credential_id=uuid.UUID(c["credential_id"]),
+                        credential_display_name=c.get("credential_display_name"),
+                        canonical_model_id=uuid.UUID(c["canonical_model_id"]),
+                        canonical_name=c["canonical_name"],
+                        context_window=c.get("context_window"),
+                        max_output_tokens=c.get("max_output_tokens"),
+                        input_price_per_million=(
+                            Decimal(c["input_price_per_million"])
+                            if c.get("input_price_per_million") is not None
+                            else None
+                        ),
+                        output_price_per_million=(
+                            Decimal(c["output_price_per_million"])
+                            if c.get("output_price_per_million") is not None
+                            else None
+                        ),
+                        supports_streaming=c.get("supports_streaming"),
+                        supports_tools=c.get("supports_tools"),
+                        supports_structured_output=c.get("supports_structured_output"),
+                        supports_vision=c.get("supports_vision"),
+                        supports_reasoning=c.get("supports_reasoning"),
+                        input_modalities=c.get("input_modalities") or [],
+                        output_modalities=c.get("output_modalities") or [],
+                        availability_status=c.get("availability_status", "available"),
+                        last_seen_at=(
+                            datetime.fromisoformat(c["last_seen_at"])
+                            if c.get("last_seen_at")
+                            else None
+                        ),
+                        capability_metadata=c.get("capability_metadata") or {},
+                        provider_model=None,
+                    )
+                    breakdown = ScoreBreakdown(
+                        final_score=float(sb["final_score"]),
+                        quality_score=float(sb["quality_score"]),
+                        speed_score=float(sb["speed_score"]),
+                        availability_score=float(sb["availability_score"]),
+                        cost_score=float(sb["cost_score"]),
+                        effective_weights=sb.get("effective_weights") or {},
+                        data_confidence=sb.get("data_confidence", "unknown"),
+                        missing_measurements=sb.get("missing_measurements") or [],
+                        explanation=sb.get("explanation", ""),
+                    )
+                    restored.append(
+                        ScoredCandidate(candidate=cand, score_breakdown=breakdown)
+                    )
+                return restored
+            except Exception:
+                pass
+
         discovery = await self.discovery_service.discover_candidates(db, ctx)
         if not discovery.eligible:
             return []
@@ -139,6 +210,51 @@ class RoutingEngine:
         )
 
         ranked = self.scorer.rank_candidates(discovery.eligible, metrics_map, weights)
+        try:
+            serialized = [
+                {
+                    "candidate": {
+                        "provider": sc.candidate.provider,
+                        "provider_model_id": sc.candidate.provider_model_id,
+                        "gateway_model_id": sc.candidate.gateway_model_id,
+                        "credential_id": str(sc.candidate.credential_id),
+                        "credential_display_name": sc.candidate.credential_display_name,
+                        "canonical_model_id": str(sc.candidate.canonical_model_id),
+                        "canonical_name": sc.candidate.canonical_name,
+                        "context_window": sc.candidate.context_window,
+                        "max_output_tokens": sc.candidate.max_output_tokens,
+                        "input_price_per_million": (
+                            str(sc.candidate.input_price_per_million)
+                            if sc.candidate.input_price_per_million is not None
+                            else None
+                        ),
+                        "output_price_per_million": (
+                            str(sc.candidate.output_price_per_million)
+                            if sc.candidate.output_price_per_million is not None
+                            else None
+                        ),
+                        "supports_streaming": sc.candidate.supports_streaming,
+                        "supports_tools": sc.candidate.supports_tools,
+                        "supports_structured_output": sc.candidate.supports_structured_output,
+                        "supports_vision": sc.candidate.supports_vision,
+                        "supports_reasoning": sc.candidate.supports_reasoning,
+                        "input_modalities": sc.candidate.input_modalities,
+                        "output_modalities": sc.candidate.output_modalities,
+                        "availability_status": sc.candidate.availability_status,
+                        "last_seen_at": (
+                            sc.candidate.last_seen_at.isoformat()
+                            if sc.candidate.last_seen_at
+                            else None
+                        ),
+                        "capability_metadata": sc.candidate.capability_metadata,
+                    },
+                    "score_breakdown": sc.score_breakdown.to_dict(),
+                }
+                for sc in ranked
+            ]
+            await set_cached_json(cache_key, serialized, ttl_seconds=15)
+        except Exception:
+            pass
         return ranked
 
     async def route(
