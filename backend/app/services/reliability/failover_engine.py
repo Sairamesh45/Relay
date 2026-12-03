@@ -79,6 +79,19 @@ from app.services.routing.scoring import ScoredCandidate
 
 logger = logging.getLogger(__name__)
 
+_BG_TELEMETRY_TASKS: set[asyncio.Task[object]] = set()
+_BG_TELEMETRY_SEMAPHORE = asyncio.Semaphore(5)
+
+
+async def drain_background_telemetry(timeout: float = 5.0) -> None:
+    """Wait for pending background telemetry tasks during graceful shutdown."""
+    if not _BG_TELEMETRY_TASKS:
+        return
+    pending = list(_BG_TELEMETRY_TASKS)
+    _, still_pending = await asyncio.wait(pending, timeout=timeout)
+    for task in still_pending:
+        task.cancel()
+
 
 @asynccontextmanager
 async def _measure_phase(
@@ -539,7 +552,7 @@ class FailoverExecutionEngine:
                 except Exception as e:
                     logger.warning("Failed to record success state or audit log: %s", e)
 
-                asyncio.create_task(
+                bg_task = asyncio.create_task(
                     self._record_success_telemetry_bg(
                         provider=cand.provider,
                         credential_id=cand.credential_id,
@@ -548,6 +561,8 @@ class FailoverExecutionEngine:
                         failover_level=failover_level,
                     )
                 )
+                _BG_TELEMETRY_TASKS.add(bg_task)
+                bg_task.add_done_callback(_BG_TELEMETRY_TASKS.discard)
 
                 trace.finish(
                     final_status="success",
@@ -763,31 +778,32 @@ class FailoverExecutionEngine:
         try:
             from app.db.session import get_session_factory
 
-            session_factory = get_session_factory()
-            async with session_factory() as bg_db:
-                await self.health_service.record_success(
-                    db=bg_db,
-                    credential_id=credential_id,
-                    model_id=provider_model_id,
-                )
-                await self.circuit_breaker.record_candidate_success(
-                    db=bg_db,
-                    provider=provider,
-                    credential_id=credential_id,
-                    model_id=provider_model_id,
-                )
-                if attempt_number > 1:
-                    await self.event_recorder.record_failover_succeeded(
+            async with _BG_TELEMETRY_SEMAPHORE:
+                session_factory = get_session_factory()
+                async with session_factory() as bg_db:
+                    await self.health_service.record_success(
+                        db=bg_db,
+                        credential_id=credential_id,
+                        model_id=provider_model_id,
+                    )
+                    await self.circuit_breaker.record_candidate_success(
                         db=bg_db,
                         provider=provider,
-                        candidate={
-                            "provider": provider,
-                            "model_id": provider_model_id,
-                            "credential_id": str(credential_id),
-                        },
-                        attempts=attempt_number,
-                        level=failover_level,
+                        credential_id=credential_id,
+                        model_id=provider_model_id,
                     )
+                    if attempt_number > 1:
+                        await self.event_recorder.record_failover_succeeded(
+                            db=bg_db,
+                            provider=provider,
+                            candidate={
+                                "provider": provider,
+                                "model_id": provider_model_id,
+                                "credential_id": str(credential_id),
+                            },
+                            attempts=attempt_number,
+                            level=failover_level,
+                        )
         except Exception as exc:
             logger.debug("Background success telemetry failed: %s", exc)
 
