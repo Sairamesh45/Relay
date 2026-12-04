@@ -549,6 +549,7 @@ class CircuitBreakerEngine:
         *,
         succeeded: bool,
         is_provider_wide: bool = False,
+        is_credential_only: bool = False,
     ) -> None:
         """Complete an admitted probe lease or generation-fenced CLOSED request."""
         if db is None:
@@ -567,6 +568,7 @@ class CircuitBreakerEngine:
             failure_threshold=self.failure_threshold,
             observation_window_seconds=self.observation_window_seconds,
             is_provider_wide=is_provider_wide,
+            is_credential_only=is_credential_only,
         )
 
     async def release_candidate_lease(

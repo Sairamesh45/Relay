@@ -190,6 +190,7 @@ async def record_closed_completion(
     failure_threshold: int,
     observation_window_seconds: float,
     is_provider_wide: bool = False,
+    is_credential_only: bool = False,
 ) -> None:
     """Apply generation-fenced success/failure updates for non-lease (CLOSED) scopes.
 
@@ -237,7 +238,9 @@ async def record_closed_completion(
     failure_keys = [
         k
         for k in non_lease_keys
-        if k[0] != "provider" or is_provider_wide
+        if (k[0] == "credential")
+        or (not is_credential_only and k[0] == "model")
+        or (not is_credential_only and k[0] == "provider" and is_provider_wide)
     ]
     if not failure_keys:
         return

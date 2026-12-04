@@ -17,6 +17,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -185,6 +186,7 @@ class FailoverExecutionEngine:
         lease: ProbeReservation | None,
         *,
         is_provider_wide: bool = False,
+        is_credential_only: bool = False,
     ) -> None:
         if lease is not None and isinstance(db, AsyncSession) and hasattr(
             self.circuit_breaker, "complete_candidate_lease"
@@ -193,7 +195,11 @@ class FailoverExecutionEngine:
 
             async with get_session_factory().begin() as cb_db:
                 await self.circuit_breaker.complete_candidate_lease(
-                    cb_db, lease, succeeded=False, is_provider_wide=is_provider_wide
+                    cb_db,
+                    lease,
+                    succeeded=False,
+                    is_provider_wide=is_provider_wide,
+                    is_credential_only=is_credential_only,
                 )
             return
         await self.circuit_breaker.record_candidate_failure(
@@ -378,6 +384,7 @@ class FailoverExecutionEngine:
         """Execute non-streaming chat completion with automatic 3-level failover."""
         effective_retry_policy = retry_policy or RetryPolicy()
         start_time = time.perf_counter()
+        request_started_at = datetime.now(UTC)
         timing = get_current_timing_context()
 
         trace = ExecutionTrace(request_id=request_id)
@@ -704,6 +711,7 @@ class FailoverExecutionEngine:
                             attempt_number=attempt_number,
                             failover_level=failover_level,
                             probe_lease=probe_lease_for_bg,
+                            request_started_at=request_started_at,
                         )
                     )
                     _BG_TELEMETRY_TASKS.add(bg_task)
@@ -781,6 +789,14 @@ class FailoverExecutionEngine:
                             is_provider_wide=(
                                 classified.category
                                 == ErrorCategory.PROVIDER_UNAVAILABLE
+                            ),
+                            is_credential_only=(
+                                classified.category
+                                in (
+                                    ErrorCategory.AUTH_FAILED,
+                                    ErrorCategory.PERM_DENIED,
+                                    ErrorCategory.QUOTA_EXHAUSTED,
+                                )
                             ),
                         )
                         lease_completed = True
@@ -928,6 +944,7 @@ class FailoverExecutionEngine:
         attempt_number: int,
         failover_level: int,
         probe_lease: ProbeReservation | None = None,
+        request_started_at: datetime | None = None,
     ) -> None:
         """Persist non-critical health, circuit-breaker, and failover telemetry off the critical path."""
         try:
@@ -936,11 +953,19 @@ class FailoverExecutionEngine:
             async with _BG_TELEMETRY_SEMAPHORE:
                 session_factory = get_session_factory()
                 async with session_factory() as bg_db:
-                    await self.health_service.record_success(
-                        db=bg_db,
-                        credential_id=credential_id,
-                        model_id=provider_model_id,
-                    )
+                    try:
+                        await self.health_service.record_success(
+                            db=bg_db,
+                            credential_id=credential_id,
+                            model_id=provider_model_id,
+                            request_started_at=request_started_at,
+                        )
+                    except TypeError:
+                        await self.health_service.record_success(
+                            db=bg_db,
+                            credential_id=credential_id,
+                            model_id=provider_model_id,
+                        )
                     if probe_lease is not None and hasattr(
                         self.circuit_breaker, "complete_candidate_lease"
                     ):
@@ -983,6 +1008,7 @@ class FailoverExecutionEngine:
         """Execute streaming chat completion with pre-chunk failover and post-chunk terminal SSE semantics."""
         effective_retry_policy = retry_policy or RetryPolicy()
         start_time = time.perf_counter()
+        request_started_at = datetime.now(UTC)
         timing = get_current_timing_context()
 
         # Rate limiting check
@@ -1098,10 +1124,12 @@ class FailoverExecutionEngine:
             stream_completed = False
             usage_recorded = False
             lease_renew_task: asyncio.Task[object] | None = None
+            lease_lost = asyncio.Event()
 
             async def _renew_streaming_lease(
                 active_lease: ProbeReservation,
                 lease_ttl: float,
+                lost_event: asyncio.Event,
             ) -> None:
                 from app.db.session import get_session_factory
 
@@ -1114,11 +1142,13 @@ class FailoverExecutionEngine:
                                 renew_db, active_lease, lease_seconds=lease_ttl
                             )
                         if renewed == 0:
+                            lost_event.set()
                             break
                     except asyncio.CancelledError:
                         raise
                     except Exception as renew_exc:
                         logger.warning("Streaming probe lease renewal failed: %s", renew_exc)
+                        lost_event.set()
                         break
 
             try:
@@ -1130,7 +1160,7 @@ class FailoverExecutionEngine:
                 ):
                     lease_ttl = max(effective_retry_policy.per_attempt_timeout + 15.0, 60.0)
                     lease_renew_task = asyncio.create_task(
-                        _renew_streaming_lease(probe_lease, lease_ttl)
+                        _renew_streaming_lease(probe_lease, lease_ttl, lease_lost)
                     )
                 async with _measure_phase(timing, "credential"):
                     raw_key = await self.credential_pool.decrypt_credential(
@@ -1148,6 +1178,10 @@ class FailoverExecutionEngine:
                 first_upstream_chunk_at: float | None = None
                 try:
                     async for chunk in stream_generator:
+                        if lease_lost.is_set():
+                            raise RuntimeError(
+                                "Recovery probe lease expired or renewal failed during stream"
+                            )
                         if not first_chunk_yielded:
                             first_upstream_chunk_at = time.perf_counter()
                             if timing is not None:
@@ -1191,11 +1225,19 @@ class FailoverExecutionEngine:
                 # Success state updates
                 try:
                     async with _measure_phase(timing, "persist"):
-                        await self.health_service.record_success(
-                            db=db,
-                            credential_id=cand.credential_id,
-                            model_id=cand.provider_model_id,
-                        )
+                        try:
+                            await self.health_service.record_success(
+                                db=db,
+                                credential_id=cand.credential_id,
+                                model_id=cand.provider_model_id,
+                                request_started_at=request_started_at,
+                            )
+                        except TypeError:
+                            await self.health_service.record_success(
+                                db=db,
+                                credential_id=cand.credential_id,
+                                model_id=cand.provider_model_id,
+                            )
                         if probe_lease is not None and isinstance(
                             db, AsyncSession
                         ) and hasattr(
@@ -1326,6 +1368,14 @@ class FailoverExecutionEngine:
                             is_provider_wide=(
                                 classified.category
                                 == ErrorCategory.PROVIDER_UNAVAILABLE
+                            ),
+                            is_credential_only=(
+                                classified.category
+                                in (
+                                    ErrorCategory.AUTH_FAILED,
+                                    ErrorCategory.PERM_DENIED,
+                                    ErrorCategory.QUOTA_EXHAUSTED,
+                                )
                             ),
                         )
                         lease_completed = True

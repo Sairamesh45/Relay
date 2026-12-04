@@ -88,6 +88,8 @@ class HealthService:
         db: AsyncSession,
         credential_id: uuid.UUID,
         model_id: str | None = None,
+        *,
+        request_started_at: datetime | None = None,
     ) -> CredentialHealth:
         """Record successful request execution for a credential.
 
@@ -105,6 +107,14 @@ class HealthService:
         ):
             return health
 
+        # Fence against stale successes when a newer failure occurred after this request started
+        if (
+            request_started_at is not None
+            and health.last_failure_at is not None
+            and health.last_failure_at > request_started_at
+        ):
+            return health
+
         now = datetime.now(UTC)
         health.consecutive_failures = 0
         health.last_success_at = now
@@ -117,7 +127,15 @@ class HealthService:
         else:
             self.cooldown_manager.clear_all_model_cooldowns(credential_id)
         if hasattr(self.cooldown_manager, "clear_shared_cooldown"):
-            await self.cooldown_manager.clear_shared_cooldown(credential_id, model_id)
+            await self.cooldown_manager.clear_shared_cooldown(
+                credential_id,
+                model_id,
+                if_started_before=(
+                    request_started_at.timestamp()
+                    if request_started_at is not None
+                    else None
+                ),
+            )
 
         await db.flush()
         return health

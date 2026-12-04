@@ -292,3 +292,88 @@ async def test_admission_exception_never_fails_open():
     with pytest.raises(OpenAIHTTPException) as exc_info:
         await engine.execute_chat_completion(AsyncMock(), user, key, req, "req-err", policy)
     assert exc_info.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_stale_health_record_success_fenced_by_request_started_at():
+    """Audit finding #7: delayed record_success must not clear newer CredentialHealth failure."""
+    from datetime import timedelta
+
+    from app.services.reliability.health_service import HealthService
+
+    cred_id = uuid.uuid4()
+    cd_mgr = CooldownManager()
+    svc = HealthService(cooldown_manager=cd_mgr)
+    t_start = datetime.now(UTC)
+    newer_failure = CredentialHealth(
+        credential_id=cred_id,
+        health_status=HealthStatus.COOLING_DOWN,
+        failure_count=2,
+        consecutive_failures=2,
+        last_failure_at=t_start + timedelta(seconds=2),
+        cooldown_until=t_start + timedelta(seconds=30),
+    )
+    svc.get_or_create_health = AsyncMock(return_value=newer_failure)
+
+    mock_db = AsyncMock()
+    res = await svc.record_success(
+        mock_db, cred_id, model_id="m1", request_started_at=t_start
+    )
+    assert res.health_status == HealthStatus.COOLING_DOWN
+    assert res.consecutive_failures == 2
+    assert res.cooldown_until is not None
+
+
+@pytest.mark.asyncio
+async def test_credential_only_failure_does_not_poison_shared_model_or_provider_circuit():
+    """Audit finding #4: tenant A credential-only 401/403 must not trip shared model/provider circuit."""
+    from sqlalchemy import delete, select
+
+    from app.db.session import get_session_factory
+    from app.models.reliability import CircuitBreakerState, CircuitState
+    from app.services.reliability.probe_leases import (
+        record_closed_completion,
+        reserve_probes,
+    )
+
+    factory = get_session_factory()
+    model_scope = ("model", f"groq:shared-{uuid.uuid4()}")
+    prov_scope = ("provider", f"prov-{uuid.uuid4()}")
+    cred_a_scope = ("credential", str(uuid.uuid4()))
+
+    try:
+        async with factory.begin() as db:
+            res = await reserve_probes(
+                db, [model_scope, prov_scope, cred_a_scope],
+                open_seconds=1, lease_seconds=60, limit=1,
+            )
+        assert res is not None
+
+        async with factory.begin() as db:
+            await record_closed_completion(
+                db,
+                res,
+                succeeded=False,
+                failure_threshold=1,
+                observation_window_seconds=60,
+                is_provider_wide=False,
+                is_credential_only=True,
+            )
+
+        async with factory.begin() as db:
+            cred_row = (await db.execute(select(CircuitBreakerState).where(
+                CircuitBreakerState.scope_type == cred_a_scope[0],
+                CircuitBreakerState.scope_id == cred_a_scope[1],
+            ))).scalar_one()
+            assert cred_row.state == CircuitState.OPEN
+
+            model_row = (await db.execute(select(CircuitBreakerState).where(
+                CircuitBreakerState.scope_type == model_scope[0],
+                CircuitBreakerState.scope_id == model_scope[1],
+            ))).scalar_one_or_none()
+            assert model_row is None
+    finally:
+        async with factory.begin() as db:
+            await db.execute(delete(CircuitBreakerState).where(
+                CircuitBreakerState.scope_id.in_([model_scope[1], prov_scope[1], cred_a_scope[1]])
+            ))
