@@ -28,6 +28,8 @@ def get_engine() -> AsyncEngine:
         settings = get_settings()
         engine_kwargs: dict[str, Any] = {
             "echo": settings.DEBUG and settings.APP_ENV == "development",
+            # SQLAlchemy can include bound values in logs and exception text.
+            "hide_parameters": True,
             "pool_pre_ping": True,
             "pool_recycle": settings.DB_POOL_RECYCLE,
         }

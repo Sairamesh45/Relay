@@ -59,8 +59,7 @@ class CooldownManager:
 
         if retry_after is not None and retry_after > 0:
             # Respect upstream provider reset duration
-            delay = float(retry_after)
-            return min(delay, max_cd)
+            return float(retry_after)
 
         # Exponential backoff based on consecutive failures
         exp = max(0, consecutive_failures - 1)

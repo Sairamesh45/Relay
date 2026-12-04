@@ -328,7 +328,7 @@ class FailoverExecutionEngine:
         last_status_code: int = 502
         last_cand: Candidate | None = None
 
-        for cand, failover_level in candidate_pipeline:
+        for candidate_index, (cand, failover_level) in enumerate(candidate_pipeline):
             if attempt_number >= max_attempts:
                 break
 
@@ -694,7 +694,22 @@ class FailoverExecutionEngine:
                         )
 
             # Backoff before next attempt
-            if attempt_number < max_attempts:
+            next_candidate = (
+                candidate_pipeline[candidate_index + 1][0]
+                if candidate_index + 1 < len(candidate_pipeline)
+                else None
+            )
+            # A 429 from one provider does not justify delaying an independent
+            # provider. Keep existing backoff for same-provider failover and
+            # preserve explicit-model behaviour.
+            independent_rate_limit_failover = (
+                not ctx.is_explicit
+                and last_classified_error is not None
+                and last_classified_error.category == ErrorCategory.RATE_LIMITED
+                and next_candidate is not None
+                and next_candidate.provider != cand.provider
+            )
+            if attempt_number < max_attempts and not independent_rate_limit_failover:
                 backoff = effective_retry_policy.calculate_backoff(attempt_number)
                 remaining_total = max(
                     0.0,

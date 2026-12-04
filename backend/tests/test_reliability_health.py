@@ -222,6 +222,7 @@ def test_cooldown_exponential_backoff_and_jitter() -> None:
     assert cd_high == 60.0
 
     # Provider Retry-After overrides exponential calculation
+    assert mgr.calculate_cooldown(consecutive_failures=1, retry_after=120) == 120
     cd_ra = mgr.calculate_cooldown(consecutive_failures=1, retry_after=18.5)
     assert cd_ra == 18.5
 
