@@ -24,6 +24,7 @@ from app.services.reliability.probe_leases import (
     complete_probe,
     record_closed_completion,
     release_probes,
+    renew_probes,
     reserve_probes,
 )
 
@@ -577,6 +578,18 @@ class CircuitBreakerEngine:
         if db is None or not reservation.leases:
             return
         await release_probes(db, reservation)
+
+    async def renew_candidate_lease(
+        self,
+        db: AsyncSession | None,
+        reservation: ProbeReservation,
+        *,
+        lease_seconds: float = 60.0,
+    ) -> int:
+        """Extend active unexpired probe leases for long-running streams."""
+        if db is None or not reservation.leases:
+            return 0
+        return await renew_probes(db, reservation, lease_seconds=lease_seconds)
 
     async def release_candidate_probe(
         self,

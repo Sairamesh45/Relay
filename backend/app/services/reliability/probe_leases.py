@@ -7,10 +7,10 @@ before inference.  Neither an ORM session nor a row lock is a lease.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
-from datetime import timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
-from sqlalchemy import delete, func, select, tuple_
+from sqlalchemy import delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,8 @@ class ProbeReservation:
 
     generations: dict[tuple[str, str], uuid.UUID | None]
     leases: dict[tuple[str, str], uuid.UUID]
+    reserved_at: datetime | None = None
+    completed_keys: set[tuple[str, str]] = field(default_factory=set)
 
 
 async def reserve_probes(
@@ -86,7 +88,30 @@ async def reserve_probes(
                                  expires_at=now + timedelta(seconds=lease_seconds)))
         leases[key] = lease_id
     await db.flush()
-    return ProbeReservation(generations, leases)
+    return ProbeReservation(generations, leases, reserved_at=now)
+
+
+async def renew_probes(
+    db: AsyncSession,
+    reservation: ProbeReservation,
+    *,
+    lease_seconds: float,
+) -> int:
+    """Extend active unexpired leases owned by this reservation."""
+    lease_ids = list(reservation.leases.values())
+    if not lease_ids or lease_seconds <= 0:
+        return 0
+    now = (await db.execute(select(func.clock_timestamp()))).scalar_one()
+    res = await db.execute(
+        update(CircuitProbeLease)
+        .where(
+            CircuitProbeLease.id.in_(lease_ids),
+            CircuitProbeLease.expires_at > now,
+        )
+        .values(expires_at=now + timedelta(seconds=lease_seconds))
+    )
+    await db.flush()
+    return int(res.rowcount or 0)
 
 
 async def complete_probe(
@@ -122,6 +147,7 @@ async def complete_probe(
         if lease is None:
             continue
         await db.delete(lease)
+        reservation.completed_keys.add(key)
         completed += 1
         if succeeded:
             state.success_count += 1
@@ -170,7 +196,9 @@ async def record_closed_completion(
     Healthy CLOSED requests with no prior failure history perform zero DB writes.
     """
     non_lease_keys = [
-        k for k in sorted(reservation.generations) if k not in reservation.leases
+        k
+        for k in sorted(reservation.generations)
+        if k not in reservation.leases and k not in reservation.completed_keys
     ]
     if not non_lease_keys:
         return
@@ -200,6 +228,8 @@ async def record_closed_completion(
             ):
                 state.failure_count = 0
                 state.success_count += 1
+                state.generation = uuid.uuid4()
+            reservation.completed_keys.add(key)
         await db.flush()
         return
 
@@ -228,7 +258,7 @@ async def record_closed_completion(
                         "failure_count": 0,
                         "success_count": 0,
                         "probe_requests_in_flight": 0,
-                        "last_state_change": now,
+                        "last_state_change": reservation.reserved_at or now,
                     }
                     for k in missing_keys
                 ]
@@ -251,15 +281,28 @@ async def record_closed_completion(
     for state in rows:
         key = (state.scope_type, state.scope_id)
         expected_gen = reservation.generations[key]
+        reservation.completed_keys.add(key)
         if state.state != CircuitState.CLOSED:
             continue
-        if expected_gen is not None and state.generation != expected_gen:
+        if expected_gen is not None:
+            if state.generation != expected_gen:
+                continue
+        elif (
+            reservation.reserved_at is not None
+            and state.last_state_change > reservation.reserved_at
+        ):
+            # Row already transitioned (tripped/recovered) after this request was reserved.
             continue
+
         elapsed = (now - state.last_state_change).total_seconds()
         if elapsed > observation_window_seconds and state.failure_count > 0:
             state.failure_count = 1
             state.last_state_change = now
+            state.generation = uuid.uuid4()
         else:
+            if state.failure_count == 0:
+                # Rotate generation on 0 -> 1 so in-flight healthy requests cannot clear this failure.
+                state.generation = uuid.uuid4()
             state.failure_count += 1
         if state.failure_count >= failure_threshold:
             state.state = CircuitState.OPEN

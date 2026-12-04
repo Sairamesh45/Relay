@@ -80,15 +80,12 @@ async def cleanup_db_session() -> AsyncGenerator[None, None]:
     from app.services.reliability.failover_engine import drain_background_telemetry
 
     await drain_background_telemetry()
-    try:
-        from sqlalchemy import delete
+    from sqlalchemy import delete
 
-        from app.models.reliability import CircuitBreakerState
+    from app.models.reliability import CircuitBreakerState
 
-        async with get_session_factory().begin() as cb_db:
-            await cb_db.execute(delete(CircuitBreakerState))
-    except Exception:
-        pass
+    async with get_session_factory().begin() as cb_db:
+        await cb_db.execute(delete(CircuitBreakerState))
     await redis_manager.close()
     await close_db_engine()
 

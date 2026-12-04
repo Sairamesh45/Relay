@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.core.gateway_errors import OpenAIHTTPException
 from app.models.reliability import CredentialHealth, HealthStatus
 from app.providers.exceptions import ProviderTimeoutError, RateLimitError
 from app.schemas.chat import (
@@ -63,7 +64,7 @@ async def test_shared_redis_cooldown_visible_across_workers_and_respects_retry_a
     cred_groq = uuid.uuid4()
 
     worker_a = CooldownManager()
-    worker_b = CooldownManager()  # Independent worker instance with empty in-memory dict
+    worker_b = CooldownManager()
 
     health = CredentialHealth(
         credential_id=cred_or,
@@ -121,7 +122,6 @@ async def test_production_sequence_openrouter_429_gemini_timeout_groq_success_th
     ]
 
     shared_cd = CooldownManager()
-    # Clean any stale Redis keys for these synthetic UUIDs
     await shared_cd.clear_shared_cooldown(cred_or, "google/gemma-4-26b-a4b-it:free")
     await shared_cd.clear_shared_cooldown(cred_gem, "gemini-3.8-flash")
     await shared_cd.clear_shared_cooldown(cred_groq, "openai/gpt-oss-20b")
@@ -212,7 +212,6 @@ async def test_production_sequence_openrouter_429_gemini_timeout_groq_success_th
     mock_db = AsyncMock()
     mock_db.add = MagicMock()
 
-    # Request 1: OpenRouter 429 -> Gemini timeout -> Groq succeeds on 3rd attempt
     res1, _ = await engine.execute_chat_completion(mock_db, user, key, req, "req-1", policy)
     assert res1.id == "chatcmpl-groq-ok"
     assert call_log == [
@@ -221,7 +220,6 @@ async def test_production_sequence_openrouter_429_gemini_timeout_groq_success_th
         "groq:openai/gpt-oss-20b",
     ]
 
-    # Request 2 (from a fresh worker CooldownManager): skips OpenRouter & Gemini immediately, hits Groq on 1st attempt!
     call_log.clear()
     engine.cooldown_manager = CooldownManager()
     res2, _ = await engine.execute_chat_completion(mock_db, user, key, req, "req-2", policy)
@@ -230,3 +228,67 @@ async def test_production_sequence_openrouter_429_gemini_timeout_groq_success_th
 
     await shared_cd.clear_shared_cooldown(cred_or, "google/gemma-4-26b-a4b-it:free")
     await shared_cd.clear_shared_cooldown(cred_gem, "gemini-3.8-flash")
+
+
+@pytest.mark.asyncio
+async def test_shorter_cooldown_does_not_overwrite_longer_retry_after():
+    """Audit finding #6: shorter cooldown must not overwrite longer Retry-After, and stale clear is fenced."""
+    mgr = CooldownManager()
+    cred_id = uuid.uuid4()
+    key = f"relay:cooldown:model:{cred_id}:m1"
+    await mgr.clear_shared_cooldown(cred_id, "m1")
+
+    await mgr._set_redis_cooldown(key, 60.0)
+    await mgr._set_redis_cooldown(key, 5.0)
+
+    from app.db.session import get_redis
+
+    redis = await get_redis()
+    ttl = await redis.ttl(key)
+    assert ttl > 30
+
+    past_ts = datetime.now(UTC).timestamp() - 10.0
+    await mgr.clear_shared_cooldown(cred_id, "m1", if_started_before=past_ts)
+    batch = await mgr.get_active_cooldowns_batch([(cred_id, "m1")])
+    assert batch[(cred_id, "m1")] is True
+
+    await mgr.clear_shared_cooldown(cred_id, "m1")
+
+
+@pytest.mark.asyncio
+async def test_admission_exception_never_fails_open():
+    """Audit finding #2: circuit admission exception skips candidate and raises 503 if none admissible."""
+    cred_id = uuid.uuid4()
+    ranked = [_cand("groq", "openai/gpt-oss-20b", cred_id)]
+
+    routing_engine = MagicMock()
+    routing_engine.get_ranked_candidates = AsyncMock(return_value=ranked)
+    health_svc = MagicMock()
+    health_svc.get_health_map = AsyncMock(return_value={})
+    health_svc.is_candidate_eligible = MagicMock(return_value=True)
+    circuit = MagicMock()
+    circuit.reserve_candidate_probe = AsyncMock(side_effect=RuntimeError("db down"))
+
+    engine = FailoverExecutionEngine(
+        routing_engine=routing_engine,
+        provider_manager=MagicMock(),
+        cooldown_manager=CooldownManager(),
+        health_service=health_svc,
+        circuit_breaker=circuit,
+        credential_pool=AsyncMock(),
+        event_recorder=AsyncMock(),
+        usage_service=AsyncMock(),
+    )
+    user = SimpleNamespace(id=uuid.uuid4())
+    key = SimpleNamespace(id=uuid.uuid4())
+    policy = SimpleNamespace(
+        routing_mode="preset",
+        routing_preset="balanced",
+        maximum_cost_per_request=None,
+        preferred_provider=None,
+    )
+    req = ChatCompletionRequest(model="auto", messages=[ChatMessage(role="user", content="hi")])
+
+    with pytest.raises(OpenAIHTTPException) as exc_info:
+        await engine.execute_chat_completion(AsyncMock(), user, key, req, "req-err", policy)
+    assert exc_info.value.status_code == 503

@@ -162,7 +162,15 @@ class FailoverExecutionEngine:
                 )
             return (lease is not None), lease
 
-        allowed = await self.circuit_breaker.reserve_candidate_probe(
+        if hasattr(self.circuit_breaker, "reserve_candidate_probe"):
+            allowed = await self.circuit_breaker.reserve_candidate_probe(
+                db=db,
+                provider=cand.provider,
+                credential_id=cand.credential_id,
+                model_id=cand.provider_model_id,
+            )
+            return allowed, None
+        allowed = await self.circuit_breaker.can_execute_candidate(
             db=db,
             provider=cand.provider,
             credential_id=cand.credential_id,
@@ -462,6 +470,15 @@ class FailoverExecutionEngine:
                 trace.record_attempt(record)
                 continue
 
+            # Check retry budget before reserving a probe/lease
+            if attempt_number >= 1 and not self.retry_budget_enforcer.can_retry():
+                logger.warning(
+                    "Retry budget depleted before attempt %d for %s",
+                    attempt_number + 1,
+                    request_id,
+                )
+                break
+
             probe_lease: ProbeReservation | None = None
             lease_completed = False
             try:
@@ -470,8 +487,26 @@ class FailoverExecutionEngine:
                     cand,
                     max(effective_retry_policy.per_attempt_timeout + 15.0, 60.0),
                 )
-            except Exception:
-                probe_reserved = True
+            except Exception as exc:
+                logger.warning(
+                    "Circuit admission failed for %s:%s (%s); skipping candidate",
+                    cand.provider,
+                    cand.provider_model_id,
+                    type(exc).__name__,
+                )
+                record = AttemptRecord(
+                    attempt_number=attempt_number + 1,
+                    candidate_id=f"{cand.provider}:{cand.provider_model_id}:{cand.credential_id}",
+                    provider=cand.provider,
+                    model_id=cand.provider_model_id,
+                    credential_id=cand.credential_id,
+                    failover_level=failover_level,
+                    status="skipped",
+                    error_category="ADMISSION_ERROR",
+                    error_message="Circuit breaker admission failed",
+                )
+                trace.record_attempt(record)
+                continue
 
             if not probe_reserved:
                 record = AttemptRecord(
@@ -641,6 +676,25 @@ class FailoverExecutionEngine:
                 except Exception as e:
                     logger.warning("Failed to record success state or audit log: %s", e)
 
+                # Complete active HALF_OPEN recovery probe leases synchronously so
+                # circuit recovery never depends on best-effort background queues.
+                if (
+                    probe_lease is not None
+                    and probe_lease.leases
+                    and isinstance(db, AsyncSession)
+                    and hasattr(self.circuit_breaker, "complete_candidate_lease")
+                ):
+                    from app.db.session import get_session_factory
+
+                    async with get_session_factory().begin() as cb_db:
+                        await self.circuit_breaker.complete_candidate_lease(
+                            cb_db, probe_lease, succeeded=True
+                        )
+                    probe_lease_for_bg = None
+                    lease_completed = True
+                else:
+                    probe_lease_for_bg = probe_lease
+
                 if len(_BG_TELEMETRY_TASKS) < 256:
                     bg_task = asyncio.create_task(
                         self._record_success_telemetry_bg(
@@ -649,7 +703,7 @@ class FailoverExecutionEngine:
                             provider_model_id=cand.provider_model_id,
                             attempt_number=attempt_number,
                             failover_level=failover_level,
-                            probe_lease=probe_lease,
+                            probe_lease=probe_lease_for_bg,
                         )
                     )
                     _BG_TELEMETRY_TASKS.add(bg_task)
@@ -1003,6 +1057,15 @@ class FailoverExecutionEngine:
             ):
                 continue
 
+            # Check retry budget before reserving a probe/lease
+            if attempt_number >= 1 and not self.retry_budget_enforcer.can_retry():
+                logger.warning(
+                    "Retry budget depleted before attempt %d for %s",
+                    attempt_number + 1,
+                    request_id,
+                )
+                break
+
             probe_lease: ProbeReservation | None = None
             lease_completed = False
             try:
@@ -1011,8 +1074,14 @@ class FailoverExecutionEngine:
                     cand,
                     max(effective_retry_policy.per_attempt_timeout + 15.0, 60.0),
                 )
-            except Exception:
-                probe_reserved = True
+            except Exception as exc:
+                logger.warning(
+                    "Streaming circuit admission failed for %s:%s (%s); skipping candidate",
+                    cand.provider,
+                    cand.provider_model_id,
+                    type(exc).__name__,
+                )
+                continue
 
             if not probe_reserved:
                 continue
@@ -1028,8 +1097,41 @@ class FailoverExecutionEngine:
 
             stream_completed = False
             usage_recorded = False
+            lease_renew_task: asyncio.Task[object] | None = None
+
+            async def _renew_streaming_lease(
+                active_lease: ProbeReservation,
+                lease_ttl: float,
+            ) -> None:
+                from app.db.session import get_session_factory
+
+                interval = max(1.0, lease_ttl / 2.0)
+                while True:
+                    await asyncio.sleep(interval)
+                    try:
+                        async with get_session_factory().begin() as renew_db:
+                            renewed = await self.circuit_breaker.renew_candidate_lease(
+                                renew_db, active_lease, lease_seconds=lease_ttl
+                            )
+                        if renewed == 0:
+                            break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as renew_exc:
+                        logger.warning("Streaming probe lease renewal failed: %s", renew_exc)
+                        break
 
             try:
+                if (
+                    probe_lease is not None
+                    and probe_lease.leases
+                    and isinstance(db, AsyncSession)
+                    and hasattr(self.circuit_breaker, "renew_candidate_lease")
+                ):
+                    lease_ttl = max(effective_retry_policy.per_attempt_timeout + 15.0, 60.0)
+                    lease_renew_task = asyncio.create_task(
+                        _renew_streaming_lease(probe_lease, lease_ttl)
+                    )
                 async with _measure_phase(timing, "credential"):
                     raw_key = await self.credential_pool.decrypt_credential(
                         db=db, credential_id=cand.credential_id
@@ -1296,6 +1398,12 @@ class FailoverExecutionEngine:
                         break
 
             finally:
+                if lease_renew_task is not None and not lease_renew_task.done():
+                    lease_renew_task.cancel()
+                    try:
+                        await lease_renew_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
                 if probe_reserved and not stream_completed and not lease_completed:
                     try:
                         await self._release_lease(db, cand, probe_lease)

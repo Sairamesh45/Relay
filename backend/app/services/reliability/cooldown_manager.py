@@ -152,12 +152,23 @@ class CooldownManager:
 
     @staticmethod
     async def _set_redis_cooldown(key: str, duration_seconds: float) -> None:
-        """Persist cooldown marker in Redis with bounded TTL (fail-open)."""
+        """Persist cooldown marker in Redis without letting a shorter cooldown overwrite a longer one."""
         ttl = max(1, int(math.ceil(duration_seconds)))
+        new_expiry = datetime.now(UTC).timestamp() + duration_seconds
+        lua = """
+        local cur = tonumber(redis.call('GET', KEYS[1]))
+        local nxt = tonumber(ARGV[1])
+        local ttl = tonumber(ARGV[2])
+        if not cur or nxt > cur then
+            redis.call('SET', KEYS[1], tostring(nxt), 'EX', ttl)
+            return 1
+        end
+        return 0
+        """
         try:
             redis = await get_redis()
             if redis is not None:
-                await redis.set(key, "1", ex=ttl)
+                await redis.eval(lua, 1, key, str(new_expiry), str(ttl))
         except Exception as exc:
             logger.debug("Redis cooldown set failed for %s: %s", key, exc)
 
@@ -202,16 +213,35 @@ class CooldownManager:
         return result
 
     async def clear_shared_cooldown(
-        self, credential_id: uuid.UUID, model_id: str | None = None
+        self,
+        credential_id: uuid.UUID,
+        model_id: str | None = None,
+        *,
+        if_started_before: float | None = None,
     ) -> None:
-        """Clear shared Redis cooldown keys upon successful recovery."""
+        """Clear shared Redis cooldown keys upon recovery (fenced against newer cooldowns)."""
         keys = [f"relay:cooldown:cred:{credential_id}"]
         if model_id:
             keys.append(f"relay:cooldown:model:{credential_id}:{model_id}")
         try:
             redis = await get_redis()
-            if redis is not None:
+            if redis is None:
+                return
+            if if_started_before is None:
                 await redis.delete(*keys)
+                return
+            # Only delete if no cooldown was set after the request started
+            lua = """
+            local threshold = tonumber(ARGV[1])
+            for i, k in ipairs(KEYS) do
+                local cur = tonumber(redis.call('GET', k))
+                if cur and cur <= threshold then
+                    redis.call('DEL', k)
+                end
+            end
+            return 1
+            """
+            await redis.eval(lua, len(keys), *keys, str(if_started_before))
         except Exception as exc:
             logger.debug("Redis cooldown clear failed: %s", exc)
 
