@@ -74,6 +74,7 @@ async def create_virtual_key(
         name=payload.name,
         expires_at=payload.expires_at,
         permissions=payload.permissions,
+        free_only=payload.free_only,
     )
     return VirtualKeyCreateResponse(
         id=key_record.id,

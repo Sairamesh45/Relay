@@ -366,6 +366,7 @@ export const api = {
     get: (id: string) => api.get(`/keys/${id}`),
     create: async (data: {
       name: string;
+      free_only?: boolean;
       model_access?: string;
       daily_limit?: number;
       routing_strategy?: string;

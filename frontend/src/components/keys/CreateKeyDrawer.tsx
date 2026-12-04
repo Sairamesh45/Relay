@@ -43,21 +43,13 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
     setIsCreating(true);
 
     try {
-      // Call backend API
+      // Call backend API (creates key + free-only routing policy atomically)
       const res = await api.keys.create({
         name: name.trim(),
+        free_only: freeOnly,
       });
 
       if (!res?.id || !res?.key) throw new Error('Invalid key creation response');
-      if (freeOnly) {
-        try {
-          await api.keys.updateRouting(res.id, { maximum_cost_per_request: 0 });
-        } catch (err) {
-          // Never leave an unrestricted key behind if applying the free-only policy fails.
-          await api.keys.revoke(res.id).catch(() => {});
-          throw err;
-        }
-      }
       const fullKey = res.key;
       setRevealedKey(fullKey);
 

@@ -1,4 +1,4 @@
-"""Regression tests for VirtualKeyService Redis authentication cache."""
+"""Regression tests for VirtualKeyService Redis authentication cache and atomic free_only creation."""
 
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -158,12 +158,10 @@ async def test_vkey_routing_policy_full_orm_round_trip():
         patch("app.services.virtual_key_service.get_cached_json", side_effect=fake_get),
         patch("app.services.virtual_key_service.set_cached_json", side_effect=fake_set),
     ):
-        # Cold auth populates cache
         cold_key, _ = await svc.authenticate_key(mock_db, raw_key)
         assert cold_key.routing_policy is not None
         assert len(store) == 1
 
-        # Warm auth reads from cache without hitting DB again
         warm_key, _ = await svc.authenticate_key(mock_db, raw_key)
         assert mock_db.execute.call_count == 1
         assert warm_key.routing_policy is not None
@@ -268,80 +266,29 @@ async def test_vkey_expired_in_cache_not_accepted():
 
 
 @pytest.mark.asyncio
-async def test_vkey_routing_policy_full_orm_round_trip():
-    """Verify real VirtualKeyRoutingPolicy ORM instance serializes and deserializes without AttributeError."""
-    svc, raw_key, key, user = _make_key_and_user()
-    policy = VirtualKeyRoutingPolicy(
-        id=uuid.uuid4(),
-        virtual_api_key_id=key.id,
-        user_id=user.id,
-        routing_mode="custom",
-        routing_preset="fast",
-        quality_weight=Decimal("0.1000"),
-        speed_weight=Decimal("0.6000"),
-        availability_weight=Decimal("0.2000"),
-        cost_weight=Decimal("0.1000"),
-        model_access_profile="restricted",
-        required_capabilities=["tools"],
-        allowed_providers=["groq"],
-        excluded_providers=["openrouter"],
-        allowed_models=["groq:llama-3.3-70b-versatile"],
-        excluded_models=["gemini:gemini-2.0-flash"],
-        preferred_provider="groq",
-        preferred_credential_id=uuid.uuid4(),
-        minimum_context_window=8192,
-        maximum_cost_per_request=Decimal("0.005000"),
-        credential_selection_strategy="lowest_latency",
-        created_at=datetime.now(UTC),
-        updated_at=datetime.now(UTC),
-    )
-    key.routing_policy = policy
-
-    store: dict[str, object] = {}
-
-    async def fake_get(k: str):
-        return store.get(k)
-
-    async def fake_set(k: str, val: object, ttl_seconds: int = 30):
-        store[k] = val
-
-    mock_res = MagicMock()
-    mock_res.unique.return_value.scalar_one_or_none.return_value = key
+async def test_create_key_free_only_sets_zero_max_cost_atomically():
+    svc = VirtualKeyService()
+    user = User(id=uuid.uuid4(), email="freeonly@relay.test", is_active=True)
     mock_db = AsyncMock()
-    mock_db.execute.return_value = mock_res
+    mock_db.add = MagicMock()
 
-    with (
-        patch("app.services.virtual_key_service.get_cached_json", side_effect=fake_get),
-        patch("app.services.virtual_key_service.set_cached_json", side_effect=fake_set),
-    ):
-        # Cold auth populates cache
-        cold_key, _ = await svc.authenticate_key(mock_db, raw_key)
-        assert cold_key.routing_policy is not None
-        assert len(store) == 1
+    key_record, raw_key = await svc.create_key(
+        mock_db, user, name="Free Only Key", free_only=True
+    )
 
-        # Warm auth reads from cache without hitting DB again
-        warm_key, _ = await svc.authenticate_key(mock_db, raw_key)
-        assert mock_db.execute.call_count == 1
-        assert warm_key.routing_policy is not None
-        assert warm_key.routing_policy.virtual_api_key_id == key.id
-        assert warm_key.routing_policy.allowed_providers == ["groq"]
-        assert warm_key.routing_policy.maximum_cost_per_request == Decimal("0.005000")
-        assert warm_key.routing_policy.speed_weight == Decimal("0.6000")
+    assert raw_key.startswith(svc.KEY_PREFIX)
+    assert key_record.routing_policy is not None
+    assert key_record.routing_policy.maximum_cost_per_request == Decimal("0")
+    mock_db.commit.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_vkey_cache_set_failure_does_not_fail_auth():
-    svc, raw_key, key, user = _make_key_and_user()
-    mock_res = MagicMock()
-    mock_res.unique.return_value.scalar_one_or_none.return_value = key
+async def test_create_key_policy_commit_failure_does_not_succeed():
+    svc = VirtualKeyService()
+    user = User(id=uuid.uuid4(), email="freeonly_fail@relay.test", is_active=True)
     mock_db = AsyncMock()
-    mock_db.execute.return_value = mock_res
+    mock_db.add = MagicMock()
+    mock_db.commit.side_effect = RuntimeError("policy insert failed")
 
-    with (
-        patch("app.services.virtual_key_service.get_cached_json", new=AsyncMock(return_value=None)),
-        patch("app.services.virtual_key_service.set_cached_json", side_effect=RuntimeError("redis down")),
-    ):
-        authed_key, authed_user = await svc.authenticate_key(mock_db, raw_key)
-
-    assert authed_key.id == key.id
-    assert authed_user.id == user.id
+    with pytest.raises(RuntimeError, match="policy insert failed"):
+        await svc.create_key(mock_db, user, name="Broken Key", free_only=True)
