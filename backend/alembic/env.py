@@ -21,7 +21,7 @@ if config.config_file_name is not None:
 
 settings = get_settings()
 # Dynamically inject DATABASE_URL from application settings
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+config.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
 
 target_metadata = Base.metadata
 

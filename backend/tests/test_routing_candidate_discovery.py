@@ -239,7 +239,7 @@ async def test_capability_and_whitelist_hard_filters(
 
 
 @pytest.mark.asyncio
-async def test_free_only_allows_listed_unknown_prices_but_rejects_other_models(db_session: AsyncSession) -> None:
+async def test_free_only_rejects_unknown_and_nonzero_prices(db_session: AsyncSession) -> None:
     user = User(id=uuid.uuid4(), email=f"free_{uuid.uuid4().hex}@example.com")
     db_session.add(user)
     await db_session.flush()
@@ -268,5 +268,5 @@ async def test_free_only_allows_listed_unknown_prices_but_rejects_other_models(d
     result = await CandidateDiscoveryService().discover_candidates(
         db_session, RoutingContext.from_request(user, key, key.routing_policy, request)
     )
-    assert [candidate.provider_model_id for candidate in result.eligible] == ["openai/gpt-oss-20b"]
-    assert len(result.excluded) == 2
+    assert result.eligible == []
+    assert len(result.excluded) == 3

@@ -1,3 +1,4 @@
+import asyncio
 import os
 import socket
 from collections.abc import AsyncGenerator
@@ -20,7 +21,7 @@ for variable in ("DATABASE_URL", "REDIS_URL"):
         raise RuntimeError("The isolated test database name must contain 'test'.")
 
 from app.core.config import get_settings  # noqa: E402
-from app.db.session import close_db_engine, get_session_factory  # noqa: E402
+from app.db.session import close_db_engine, get_session_factory, redis_manager  # noqa: E402
 from app.main import app  # noqa: E402
 
 settings = get_settings()
@@ -31,6 +32,11 @@ def block_external_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent unmocked provider requests and non-local database connections."""
     original_connect = socket.socket.connect
     original_connect_ex = socket.socket.connect_ex
+    original_create_connection = asyncio.BaseEventLoop.create_connection
+    temporary_loop = asyncio.new_event_loop()
+    loop_type = type(temporary_loop)
+    temporary_loop.close()
+    original_sock_connect = loop_type.sock_connect
 
     def check_address(address: object) -> None:
         if not isinstance(address, tuple) or address[0] not in (
@@ -46,8 +52,19 @@ def block_external_network(monkeypatch: pytest.MonkeyPatch) -> None:
         check_address(address)
         return original_connect_ex(sock, address)
 
+    async def safe_create_connection(loop, protocol_factory, host=None, port=None, **kwargs):
+        if host is not None:
+            check_address((host, port))
+        return await original_create_connection(loop, protocol_factory, host, port, **kwargs)
+
+    async def safe_sock_connect(loop, sock, address):
+        check_address(address)
+        return await original_sock_connect(loop, sock, address)
+
     monkeypatch.setattr(socket.socket, "connect", safe_connect)
     monkeypatch.setattr(socket.socket, "connect_ex", safe_connect_ex)
+    monkeypatch.setattr(asyncio.BaseEventLoop, "create_connection", safe_create_connection)
+    monkeypatch.setattr(loop_type, "sock_connect", safe_sock_connect)
 
 
 @pytest.fixture(autouse=True)
@@ -60,6 +77,10 @@ def setup_test_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 async def cleanup_db_session() -> AsyncGenerator[None, None]:
     """Dispose DB engine after each async test to prevent cross-event-loop connection leakage."""
     yield
+    from app.services.reliability.failover_engine import drain_background_telemetry
+
+    await drain_background_telemetry()
+    await redis_manager.close()
     await close_db_engine()
 
 
