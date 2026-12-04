@@ -37,6 +37,7 @@ class GatewayUsageService:
         total_tokens: int | None = None,
         error_code: str | None = None,
         error_summary: str | None = None,
+        commit: bool = True,
     ) -> GatewayRequestLog:
         """Record an immutable gateway request log entry without storing sensitive prompt content."""
         if (
@@ -66,7 +67,8 @@ class GatewayUsageService:
             created_at=datetime.now(UTC),
         )
         db.add(log)
-        await db.commit()
+        if commit:
+            await db.commit()
         return log
 
     async def get_usage_summary(

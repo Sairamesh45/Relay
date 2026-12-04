@@ -633,6 +633,7 @@ class FailoverExecutionEngine:
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
                             total_tokens=total_tokens,
+                            commit=False,
                         )
 
                         routing_mode = ctx.alias or (
@@ -1275,6 +1276,7 @@ class FailoverExecutionEngine:
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
                             total_tokens=total_tokens,
+                            commit=False,
                         )
 
                         routing_mode = ctx.alias or (
