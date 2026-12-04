@@ -265,6 +265,48 @@ class TestCircuitBreakerEngine:
         )
         assert other_exec is True
 
+    @pytest.mark.asyncio
+    async def test_healthy_candidate_gate_does_not_persist_closed_states(
+        self, db_session: AsyncSession, engine: CircuitBreakerEngine
+    ) -> None:
+        """The normal request path must not write three CLOSED breaker rows."""
+        credential_id = uuid.uuid4()
+        provider = f"healthy-{uuid.uuid4().hex}"
+        admitted = await engine.reserve_candidate_probe(
+            db_session,
+            provider=provider,
+            credential_id=credential_id,
+            model_id="llama-test",
+        )
+
+        assert admitted is True
+        result = await db_session.execute(
+            select(CircuitBreakerState).where(
+                CircuitBreakerState.scope_id.in_(
+                    [f"{provider}:llama-test", str(credential_id), provider]
+                )
+            )
+        )
+        assert result.scalars().all() == []
+
+    @pytest.mark.asyncio
+    async def test_candidate_gate_blocks_persisted_open_scope(
+        self, db_session: AsyncSession, engine: CircuitBreakerEngine
+    ) -> None:
+        """Optimized gate keeps model-scoped circuit protection intact."""
+        credential_id = uuid.uuid4()
+        model_scope = "groq:llama-open"
+        for _ in range(5):
+            await engine.record_failure(db_session, "model", model_scope)
+
+        admitted = await engine.reserve_candidate_probe(
+            db_session,
+            provider="groq",
+            credential_id=credential_id,
+            model_id="llama-open",
+        )
+        assert admitted is False
+
     # --------------------------------------------------------------------------
     # 7. Observation Window Counter Reset in CLOSED
     # --------------------------------------------------------------------------

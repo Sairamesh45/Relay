@@ -312,6 +312,15 @@ class FailoverExecutionEngine:
             effective_retry_policy.max_failover_candidates + 1,
         )
 
+        # Health state is request-invariant.  Loading it once avoids an N+1
+        # query when auto routing has multiple eligible candidates.
+        try:
+            health_by_credential = await self.health_service.get_health_map(
+                db, [candidate.credential_id for candidate, _ in candidate_pipeline]
+            )
+        except Exception:
+            health_by_credential = {}
+
         all_circuits_open = True
         attempt_number = 0
         last_classified_error: ClassifiedError | None = None
@@ -335,10 +344,7 @@ class FailoverExecutionEngine:
                 break
 
             # 3. Check Health, Cooldown, and Circuit Breaker
-            try:
-                health = await self.health_service.get_health(db, cand.credential_id)
-            except Exception:
-                health = None
+            health = health_by_credential.get(cand.credential_id)
 
             if not self.health_service.is_candidate_eligible(
                 health, cand.provider_model_id
@@ -358,16 +364,16 @@ class FailoverExecutionEngine:
                 continue
 
             try:
-                can_execute = await self.circuit_breaker.can_execute_candidate(
+                probe_reserved = await self.circuit_breaker.reserve_candidate_probe(
                     db=db,
                     provider=cand.provider,
                     credential_id=cand.credential_id,
                     model_id=cand.provider_model_id,
                 )
             except Exception:
-                can_execute = True
+                probe_reserved = True
 
-            if not can_execute:
+            if not probe_reserved:
                 record = AttemptRecord(
                     attempt_number=attempt_number + 1,
                     candidate_id=f"{cand.provider}:{cand.provider_model_id}:{cand.credential_id}",
@@ -409,23 +415,6 @@ class FailoverExecutionEngine:
                     trace.record_attempt(record)
                     break
                 self.retry_budget_enforcer.record_retry()
-
-            # Reserve probe if candidate is in HALF_OPEN (enforces probe concurrency limit)
-            probe_reserved = await self._reserve_candidate_probe(db=db, candidate=cand)
-            if not probe_reserved:
-                record = AttemptRecord(
-                    attempt_number=attempt_number,
-                    candidate_id=f"{cand.provider}:{cand.provider_model_id}:{cand.credential_id}",
-                    provider=cand.provider,
-                    model_id=cand.provider_model_id,
-                    credential_id=cand.credential_id,
-                    failover_level=failover_level,
-                    status="skipped",
-                    error_category="CIRCUIT_OPEN",
-                    error_message="Circuit breaker probe concurrency limit reached for half-open circuit",
-                )
-                trace.record_attempt(record)
-                continue
 
             # Record attempt start
             record = AttemptRecord(
@@ -844,6 +833,13 @@ class FailoverExecutionEngine:
             effective_retry_policy.max_failover_candidates + 1,
         )
 
+        try:
+            health_by_credential = await self.health_service.get_health_map(
+                db, [candidate.credential_id for candidate, _ in candidate_pipeline]
+            )
+        except Exception:
+            health_by_credential = {}
+
         all_circuits_open = True
         attempt_number = 0
         first_chunk_yielded = False
@@ -865,10 +861,7 @@ class FailoverExecutionEngine:
                 break
 
             # Check health, cooldown, and circuit breaker
-            try:
-                health = await self.health_service.get_health(db, cand.credential_id)
-            except Exception:
-                health = None
+            health = health_by_credential.get(cand.credential_id)
 
             if not self.health_service.is_candidate_eligible(
                 health, cand.provider_model_id
@@ -876,16 +869,16 @@ class FailoverExecutionEngine:
                 continue
 
             try:
-                can_execute = await self.circuit_breaker.can_execute_candidate(
+                probe_reserved = await self.circuit_breaker.reserve_candidate_probe(
                     db=db,
                     provider=cand.provider,
                     credential_id=cand.credential_id,
                     model_id=cand.provider_model_id,
                 )
             except Exception:
-                can_execute = True
+                probe_reserved = True
 
-            if not can_execute:
+            if not probe_reserved:
                 continue
 
             all_circuits_open = False
@@ -896,11 +889,6 @@ class FailoverExecutionEngine:
                 if not self.retry_budget_enforcer.can_retry():
                     break
                 self.retry_budget_enforcer.record_retry()
-
-            # Reserve probe if candidate has half-open circuit scopes
-            probe_reserved = await self._reserve_candidate_probe(db=db, candidate=cand)
-            if not probe_reserved:
-                continue
 
             stream_completed = False
             usage_recorded = False

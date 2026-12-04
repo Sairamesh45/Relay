@@ -48,6 +48,43 @@ class CircuitBreakerEngine:
     def _get_key(self, scope_type: str, scope_id: str) -> tuple[str, str]:
         return (scope_type.lower().strip(), str(scope_id).strip())
 
+    async def _get_existing_states(
+        self, db: AsyncSession | None, scopes: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], CircuitBreakerState]:
+        """Fetch only already-persisted breaker states in one query.
+
+        A missing state is deliberately treated as CLOSED.  Creating a durable
+        row for every healthy model/credential/provider on every request turned
+        the normal routing path into several avoidable read/write round trips.
+        States are created only when a failure needs to be recorded.
+        """
+        keys = [self._get_key(scope_type, scope_id) for scope_type, scope_id in scopes]
+        if not keys:
+            return {}
+        if db is None:
+            return {
+                key: self._in_memory_states[key]
+                for key in keys
+                if key in self._in_memory_states
+            }
+
+        # SQL tuple comparisons are portable across the supported PostgreSQL
+        # deployment and test SQLite database.
+        from sqlalchemy import tuple_
+
+        stmt = select(CircuitBreakerState).where(
+            tuple_(CircuitBreakerState.scope_type, CircuitBreakerState.scope_id).in_(
+                keys
+            )
+        )
+        result = await db.execute(stmt)
+        states = {
+            self._get_key(state.scope_type, state.scope_id): state
+            for state in result.scalars().all()
+        }
+        self._in_memory_states.update(states)
+        return states
+
     async def get_or_create_state(
         self,
         db: AsyncSession | None,
@@ -183,8 +220,11 @@ class CircuitBreakerEngine:
             scopes_to_check.append(("provider", provider.lower().strip()))
 
         now = datetime.now(UTC)
+        states = await self._get_existing_states(db, scopes_to_check)
         for s_type, s_id in scopes_to_check:
-            state = await self.get_or_create_state(db, s_type, s_id)
+            state = states.get(self._get_key(s_type, s_id))
+            if state is None:  # Absent breaker state means closed/healthy.
+                continue
             if state.state == CircuitState.OPEN:
                 elapsed = (now - state.last_state_change).total_seconds()
                 if elapsed < self.open_duration_seconds:
@@ -193,6 +233,53 @@ class CircuitBreakerEngine:
                 if state.probe_requests_in_flight >= self.probe_concurrency_limit:
                     return False
 
+        return True
+
+    async def reserve_candidate_probe(
+        self,
+        db: AsyncSession | None,
+        provider: str,
+        credential_id: uuid.UUID | str | None = None,
+        model_id: str | None = None,
+    ) -> bool:
+        """Atomically-ish gate a candidate without creating healthy breaker rows.
+
+        Only persisted OPEN/HALF_OPEN states need a reservation.  Normal CLOSED
+        candidates therefore require one batched lookup and no database writes.
+        """
+        scopes: list[tuple[str, str]] = []
+        if model_id:
+            scopes.append(("model", f"{provider}:{model_id}"))
+        if credential_id:
+            scopes.append(("credential", str(credential_id)))
+        if provider:
+            scopes.append(("provider", provider.lower().strip()))
+
+        now = datetime.now(UTC)
+        states = await self._get_existing_states(db, scopes)
+        reserved: list[tuple[str, str]] = []
+        for scope_type, scope_id in scopes:
+            state = states.get(self._get_key(scope_type, scope_id))
+            if state is None or state.state == CircuitState.CLOSED:
+                continue
+            if state.state == CircuitState.OPEN:
+                if (now - state.last_state_change).total_seconds() < self.open_duration_seconds:
+                    return False
+                state.state = CircuitState.HALF_OPEN
+                state.last_state_change = now
+                state.success_count = 0
+                state.probe_requests_in_flight = 0
+            if state.probe_requests_in_flight >= self.probe_concurrency_limit:
+                for reserved_type, reserved_id in reserved:
+                    reserved_state = states[self._get_key(reserved_type, reserved_id)]
+                    reserved_state.probe_requests_in_flight -= 1
+                if db is not None and reserved:
+                    await db.flush()
+                return False
+            state.probe_requests_in_flight += 1
+            reserved.append((scope_type, scope_id))
+        if db is not None and reserved:
+            await db.flush()
         return True
 
     async def record_success(
@@ -205,7 +292,16 @@ class CircuitBreakerEngine:
         model_id: str | None = None,
     ) -> CircuitBreakerState:
         """Record successful execution. Closes circuit if in HALF_OPEN and threshold met."""
-        state = await self.get_or_create_state(db, scope_type, scope_id)
+        key = self._get_key(scope_type, scope_id)
+        states = await self._get_existing_states(db, [(scope_type, scope_id)])
+        state = states.get(key)
+        # No failure history means there is no durable circuit state to update.
+        if state is None:
+            return CircuitBreakerState(
+                scope_type=key[0], scope_id=key[1], state=CircuitState.CLOSED,
+                failure_count=0, success_count=0, probe_requests_in_flight=0,
+                last_state_change=datetime.now(UTC),
+            )
         now = datetime.now(UTC)
 
         if state.state == CircuitState.HALF_OPEN:

@@ -70,6 +70,19 @@ class HealthService:
         res = await db.execute(stmt)
         return res.scalars().first()
 
+    async def get_health_map(
+        self, db: AsyncSession, credential_ids: list[uuid.UUID]
+    ) -> dict[uuid.UUID, CredentialHealth]:
+        """Return health states for a candidate set in one database round trip."""
+        unique_ids = list(set(credential_ids))
+        if not unique_ids:
+            return {}
+        stmt = select(CredentialHealth).where(
+            CredentialHealth.credential_id.in_(unique_ids)
+        )
+        result = await db.execute(stmt)
+        return {health.credential_id: health for health in result.scalars().all()}
+
     async def record_success(
         self,
         db: AsyncSession,
