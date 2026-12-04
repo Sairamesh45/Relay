@@ -18,6 +18,7 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
   const { showToast } = useToast();
 
   const [name, setName] = useState('');
+  const [freeOnly, setFreeOnly] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
 
   // One-time key reveal state
@@ -25,6 +26,7 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
 
   const handleReset = () => {
     setName('');
+    setFreeOnly(false);
     setRevealedKey(null);
     setIsCreating(false);
   };
@@ -41,9 +43,10 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
     setIsCreating(true);
 
     try {
-      // Call backend API
+      // Call backend API (creates key + free-only routing policy atomically)
       const res = await api.keys.create({
         name: name.trim(),
+        free_only: freeOnly,
       });
 
       if (!res?.id || !res?.key) throw new Error('Invalid key creation response');
@@ -103,6 +106,21 @@ export const CreateKeyDrawer: React.FC<CreateKeyDrawerProps> = ({
               className="w-full px-[14px] py-[11px] rounded-input border border-line bg-white text-ink text-sm focus:border-violet focus:outline-none transition-colors"
             />
           </div>
+
+          <label className="flex items-start gap-2.5 p-3 rounded-[12px] border border-line bg-white/70 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={freeOnly}
+              onChange={(e) => setFreeOnly(e.target.checked)}
+              className="mt-0.5 h-4 w-4 accent-violet rounded border-line"
+            />
+            <span className="text-[13px] text-ink leading-snug">
+              <span className="font-medium block">Free models only</span>
+              <span className="text-mute text-[12px]">
+                Restrict this key to zero-cost models (sets max cost per request to $0).
+              </span>
+            </span>
+          </label>
 
           <div className="pt-3">
             <Button

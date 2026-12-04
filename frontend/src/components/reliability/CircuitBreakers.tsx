@@ -52,6 +52,7 @@ export const CircuitBreakers: React.FC<CircuitBreakersProps> = ({
             groq: 'Groq',
             cerebras: 'Cerebras',
             openrouter: 'OpenRouter',
+            opencode: 'OpenCode',
           };
 
           const mapped: CircuitStatus[] = creds.map((c: any) => {

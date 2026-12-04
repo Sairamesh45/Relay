@@ -43,6 +43,7 @@ export const FailoverEventsTable: React.FC<FailoverEventsTableProps> = ({
             groq: 'Groq',
             cerebras: 'Cerebras',
             openrouter: 'OpenRouter',
+            opencode: 'OpenCode',
           };
 
           const mapped: FailoverEvent[] = res.items.map((ev: any) => {

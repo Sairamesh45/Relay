@@ -73,6 +73,18 @@ const DEFAULT_CHANNELS: ProviderHealthItem[] = [
     quotaPercent: 0,
     confirmedByProvider: false,
   },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    isCoolingDown: false,
+    cooldownSeconds: 0,
+    modelsCount: 0,
+    connectedKeys: '0 keys',
+    medianLatency: '0 ms',
+    latencyHistory: [0, 0, 0, 0, 0, 0, 0, 0],
+    quotaPercent: 0,
+    confirmedByProvider: false,
+  },
 ];
 
 export const ProviderHealthMatrix: React.FC<ProviderHealthMatrixProps> = ({

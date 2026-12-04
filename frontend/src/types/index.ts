@@ -40,7 +40,7 @@ export interface User {
 
 export interface ProviderCredential {
   id: string;
-  provider: 'google' | 'groq' | 'cerebras' | 'openrouter';
+  provider: 'google' | 'groq' | 'cerebras' | 'openrouter' | 'opencode';
   name: string;
   isHealthy: boolean;
   modelCount: number;

@@ -280,7 +280,7 @@ class HealthService:
         db: AsyncSession,
     ) -> dict[str, Any]:
         """Generate aggregated health matrix across all supported AI providers."""
-        supported_providers = ["gemini", "groq", "openrouter"]
+        supported_providers = ["gemini", "groq", "openrouter", "opencode"]
 
         # Fetch all credentials joined with their health
         stmt = (

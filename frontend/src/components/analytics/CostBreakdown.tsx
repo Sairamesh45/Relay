@@ -55,6 +55,7 @@ export const CostBreakdown: React.FC<CostBreakdownProps> = ({
       groq: 'Groq',
       cerebras: 'Cerebras',
       openrouter: 'OpenRouter',
+      opencode: 'OpenCode',
     };
 
     return Object.entries(byProvider).map(([key, val]) => ({

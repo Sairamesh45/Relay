@@ -22,6 +22,18 @@ FREE_MODEL_IDS: dict[str, frozenset[str]] = {
         "google/gemma-4-26b-a4b-it:free",
         "google/gemma-4-31b-it:free",
     }),
+    "opencode": frozenset({
+        "big-pickle",
+        "deepseek-v4.1-flash-free",
+        "flint-40b-free",
+        "hy4-flash-free",
+        "iceman-free",
+        "mimo-v2.6-flash-free",
+        "nemotron-3.5-lightning-free",
+        "nemotron-3.5-super-vl-free",
+        "seaglass-alpha-free",
+        "tidepool-alpha-free",
+    }),
 }
 
 

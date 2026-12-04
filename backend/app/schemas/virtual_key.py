@@ -19,6 +19,9 @@ class VirtualKeyCreate(BaseModel):
     permissions: dict[str, Any] = Field(
         default_factory=dict, description="Optional permission scope dict"
     )
+    free_only: bool = Field(
+        False, description="Restrict this virtual key to zero-cost free models"
+    )
 
 
 class VirtualKeyRead(BaseModel):

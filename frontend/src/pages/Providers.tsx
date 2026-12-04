@@ -54,6 +54,19 @@ const SUPPORTED_PROVIDERS: ProviderData[] = [
     isCoolingDown: false,
     cooldownSeconds: 0,
   },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    providerKey: 'opencode',
+    isHealthy: true,
+    modelCount: 0,
+    medianLatency: '0 ms',
+    connectedKeys: '0 keys',
+    quotaPercent: 0,
+    latencyHistory: [0, 0, 0, 0, 0, 0, 0, 0],
+    isCoolingDown: false,
+    cooldownSeconds: 0,
+  },
 ];
 
 export const Providers: React.FC<ProvidersProps> = ({ initialProviders }) => {

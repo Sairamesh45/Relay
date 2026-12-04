@@ -86,6 +86,7 @@ class VirtualKeyService:
         name: str,
         expires_at: datetime | None = None,
         permissions: dict[str, Any] | None = None,
+        free_only: bool = False,
     ) -> tuple[VirtualAPIKey, str]:
         """Generate, securely hash, and store a new virtual API key for the user.
 
@@ -119,6 +120,7 @@ class VirtualKeyService:
             availability_weight=Decimal("0.2500"),
             cost_weight=Decimal("0.2500"),
             model_access_profile="all_models",
+            maximum_cost_per_request=Decimal("0") if free_only else None,
             credential_selection_strategy="round_robin",
         )
         db.add(routing_policy)
