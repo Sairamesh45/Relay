@@ -125,7 +125,12 @@ class RoutingEngine:
             f"{int(ctx.requires_streaming)}:{int(ctx.requires_structured_output)}"
         )
         timing = get_current_timing_context()
-        if timing is not None:
+        # Cached rankings from older policies or pricing snapshots cannot be
+        # trusted for a free-only key. Re-evaluate its hard constraints.
+        free_only = getattr(ctx.policy, "maximum_cost_per_request", None) == 0
+        if free_only:
+            cached = None
+        elif timing is not None:
             async with timing.measure("routing_cache"):
                 cached = await get_cached_json(cache_key)
         else:
@@ -276,7 +281,8 @@ class RoutingEngine:
                 }
                 for sc in ranked
             ]
-            await set_cached_json(cache_key, serialized, ttl_seconds=15)
+            if not free_only:
+                await set_cached_json(cache_key, serialized, ttl_seconds=15)
         except Exception:
             pass
         return ranked

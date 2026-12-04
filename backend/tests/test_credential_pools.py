@@ -370,3 +370,9 @@ async def test_deferred_credential_decryption(db_session: AsyncSession) -> None:
     # Deferred decryption yields plaintext exactly
     decrypted = await pool_mgr.decrypt_credential(db_session, cred.id)
     assert decrypted == raw_secret
+
+    # A cached candidate cannot use a credential after it is revoked.
+    cred.status = "revoked"
+    await db_session.commit()
+    with pytest.raises(ValueError):
+        await pool_mgr.decrypt_credential(db_session, cred.id)

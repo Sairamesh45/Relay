@@ -179,3 +179,19 @@ async def test_routing_cache_malformed_payload_falls_back_to_db():
         res = await engine.get_ranked_candidates(mock_db, ctx)
         assert len(res) == 1
         assert engine.discovery_service.discover_candidates.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_free_only_never_uses_cached_candidates():
+    engine = RoutingEngine()
+    ctx = _make_ctx(model="auto")
+    ctx.policy.maximum_cost_per_request = Decimal("0")
+    engine.discovery_service = MagicMock(
+        discover_candidates=AsyncMock(
+            return_value=CandidateDiscoveryResult(eligible=[], excluded={})
+        )
+    )
+    with patch("app.services.routing.engine.get_cached_json", new=AsyncMock()) as get_cache:
+        assert await engine.get_ranked_candidates(AsyncMock(), ctx) == []
+        get_cache.assert_not_awaited()
+    engine.discovery_service.discover_candidates.assert_awaited_once()

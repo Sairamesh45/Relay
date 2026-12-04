@@ -22,8 +22,10 @@ def production_settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, **values)
 
 
-def test_default_settings_load_correctly() -> None:
+def test_default_settings_load_correctly(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify that default settings load with expected values when no overrides are given."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
     settings = Settings(_env_file=None)
     assert settings.APP_NAME == "Unified AI Gateway"
     assert settings.APP_ENV == "development"

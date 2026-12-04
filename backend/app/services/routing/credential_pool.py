@@ -78,7 +78,10 @@ class CredentialPoolManager:
 
         Never decrypts credentials during candidate discovery or scoring.
         """
-        stmt = select(ProviderCredential).where(ProviderCredential.id == credential_id)
+        stmt = select(ProviderCredential).where(
+            ProviderCredential.id == credential_id,
+            ProviderCredential.status == "active",
+        )
         res = await db.execute(stmt)
         cred = res.scalar_one_or_none()
         if not cred:
