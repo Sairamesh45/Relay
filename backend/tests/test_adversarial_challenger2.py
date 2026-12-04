@@ -42,7 +42,7 @@ class TestMultiTenantIsolationAdversarial:
     async def test_provider_credentials_tenant_isolation(
         self,
         client: AsyncClient,
-        mock_providers: MockProviderController,
+        mock_providers: MockProviderController,  # noqa: F811 - pytest fixture
     ) -> None:
         """User B cannot read, validate, revalidate, or delete User A's credentials."""
         user_a_id = str(uuid.uuid4())
@@ -176,7 +176,7 @@ class TestMultiTenantIsolationAdversarial:
     async def test_routing_policies_isolation_and_credential_hijack_prevention(
         self,
         client: AsyncClient,
-        mock_providers: MockProviderController,
+        mock_providers: MockProviderController,  # noqa: F811 - pytest fixture
     ) -> None:
         """User B cannot read/modify User A's routing policy and cannot attach User A's credential."""
         user_a_id = str(uuid.uuid4())
@@ -247,7 +247,7 @@ class TestMultiTenantIsolationAdversarial:
     async def test_reliability_telemetry_and_quotas_tenant_isolation(
         self,
         client: AsyncClient,
-        mock_providers: MockProviderController,
+        mock_providers: MockProviderController,  # noqa: F811 - pytest fixture
     ) -> None:
         """User B cannot see User A's quotas, credential health, or reliability events."""
         user_a_id = str(uuid.uuid4())
