@@ -290,3 +290,31 @@ async def test_renew_probes_extends_active_lease() -> None:
                 CircuitBreakerState.scope_type == scope[0],
                 CircuitBreakerState.scope_id == scope[1],
             ))
+
+
+@pytest.mark.asyncio
+async def test_renew_probes_returns_zero_when_lease_expired() -> None:
+    """Task 1: expired lease cannot be renewed (returns 0 so caller aborts stalled stream)."""
+    factory = get_session_factory()
+    scope = ("model", f"test:{uuid.uuid4()}")
+    async with factory.begin() as db:
+        db.add(CircuitBreakerState(scope_type=scope[0], scope_id=scope[1],
+                                   state=CircuitState.OPEN, failure_count=5,
+                                   success_count=0, probe_requests_in_flight=0,
+                                   last_state_change=datetime.now(UTC) - timedelta(minutes=1)))
+    try:
+        async with factory.begin() as db:
+            res = await reserve_probes(db, [scope], open_seconds=1, lease_seconds=5, limit=1)
+        assert res is not None
+        async with factory.begin() as db:
+            await db.execute(update(CircuitProbeLease).where(
+                CircuitProbeLease.id == res.leases[scope]
+            ).values(expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+        async with factory.begin() as db:
+            assert await renew_probes(db, res, lease_seconds=60) == 0
+    finally:
+        async with factory.begin() as db:
+            await db.execute(delete(CircuitBreakerState).where(
+                CircuitBreakerState.scope_type == scope[0],
+                CircuitBreakerState.scope_id == scope[1],
+            ))

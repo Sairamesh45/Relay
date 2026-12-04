@@ -1178,11 +1178,40 @@ class FailoverExecutionEngine:
                 upstream_started = time.perf_counter()
                 first_upstream_chunk_at: float | None = None
                 try:
-                    async for chunk in stream_generator:
-                        if lease_lost.is_set():
-                            raise RuntimeError(
-                                "Recovery probe lease expired or renewal failed during stream"
+                    stream_iter = stream_generator.__aiter__()
+                    while True:
+                        if lease_renew_task is None:
+                            try:
+                                chunk = await stream_iter.__anext__()
+                            except StopAsyncIteration:
+                                break
+                        else:
+                            if lease_lost.is_set():
+                                raise RuntimeError(
+                                    "Recovery probe lease expired or renewal failed during stream"
+                                )
+                            next_task = asyncio.create_task(stream_iter.__anext__())
+                            lost_task = asyncio.create_task(lease_lost.wait())
+                            done, pending = await asyncio.wait(
+                                {next_task, lost_task},
+                                return_when=asyncio.FIRST_COMPLETED,
                             )
+                            for p in pending:
+                                p.cancel()
+                                try:
+                                    await p
+                                except (asyncio.CancelledError, StopAsyncIteration):
+                                    pass
+                            if lost_task in done or lease_lost.is_set():
+                                if hasattr(stream_generator, "aclose"):
+                                    await stream_generator.aclose()
+                                raise RuntimeError(
+                                    "Recovery probe lease expired or renewal failed during stream"
+                                )
+                            try:
+                                chunk = next_task.result()
+                            except StopAsyncIteration:
+                                break
                         if not first_chunk_yielded:
                             first_upstream_chunk_at = time.perf_counter()
                             if timing is not None:
