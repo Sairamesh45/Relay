@@ -794,8 +794,8 @@ class FailoverExecutionEngine:
                             is_credential_only=(
                                 classified.category
                                 in (
-                                    ErrorCategory.AUTH_FAILED,
-                                    ErrorCategory.PERM_DENIED,
+                                    ErrorCategory.AUTHENTICATION_FAILED,
+                                    ErrorCategory.PERMISSION_DENIED,
                                     ErrorCategory.QUOTA_EXHAUSTED,
                                 )
                             ),
@@ -1403,8 +1403,8 @@ class FailoverExecutionEngine:
                             is_credential_only=(
                                 classified.category
                                 in (
-                                    ErrorCategory.AUTH_FAILED,
-                                    ErrorCategory.PERM_DENIED,
+                                    ErrorCategory.AUTHENTICATION_FAILED,
+                                    ErrorCategory.PERMISSION_DENIED,
                                     ErrorCategory.QUOTA_EXHAUSTED,
                                 )
                             ),
