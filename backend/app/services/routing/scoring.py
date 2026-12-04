@@ -129,6 +129,8 @@ class ModelScorer:
         # 3. Availability dimension: Derived from operational success rate
         if metrics and metrics.sample_count > 0:
             availability_score = max(0.0, min(1.0, metrics.success_rate))
+            if metrics.sample_count >= 3 and metrics.success_rate < 0.8:
+                speed_score *= max(0.2, metrics.success_rate)
         else:
             missing.append("historical_availability")
             availability_score = 0.75  # Verified available in provider model catalog
