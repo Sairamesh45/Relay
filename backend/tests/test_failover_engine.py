@@ -394,8 +394,42 @@ class TestFailoverEngine:
         assert trace.attempts[1].provider == "gemini"
 
     # --------------------------------------------------------------------------
-    # 4b. Quota Exhaustion Failover: 402 on Provider A fails over to Provider B
+    # 4b. Rate-limited auto candidate falls through to a different provider
     # --------------------------------------------------------------------------
+    @pytest.mark.asyncio
+    async def test_rate_limit_cross_provider_has_no_retry_wait(
+        self, test_context, mock_db
+    ) -> None:
+        user, key, policy = test_context
+        first = make_dummy_scored_candidate("openrouter", "first", uuid.uuid4())
+        second = make_dummy_scored_candidate("groq", "second", uuid.uuid4())
+        response = MagicMock(spec=ChatCompletionResponse, usage=None)
+        failed = MagicMock(create_chat_completion=AsyncMock(
+            side_effect=RateLimitError(message="rate limited", status_code=429)
+        ))
+        succeeded = MagicMock(create_chat_completion=AsyncMock(return_value=response))
+        engine = FailoverExecutionEngine(
+            routing_engine=MagicMock(get_ranked_candidates=AsyncMock(return_value=[first, second])),
+            provider_manager=MagicMock(get_provider=MagicMock(
+                side_effect=lambda provider: failed if provider == "openrouter" else succeeded
+            )),
+            credential_pool=MagicMock(decrypt_credential=AsyncMock(return_value="mock")),
+            usage_service=MagicMock(record_request=AsyncMock()),
+            retry_budget_enforcer=RetryBudgetEnforcer(),
+        )
+        request = ChatCompletionRequest(model="auto", messages=[ChatMessage(role="user", content="Hi")])
+        timing = RequestTimingContext()
+        token = current_timing_context.set(timing)
+        try:
+            actual, trace = await engine.execute_chat_completion(
+                mock_db, user, key, request, "req-rate-limit", policy
+            )
+        finally:
+            current_timing_context.reset(token)
+        assert actual is response
+        assert trace.total_attempts == 2
+        assert "retry_wait" not in timing.durations
+
     @pytest.mark.asyncio
     async def test_quota_exhausted_fails_over_to_next_candidate(
         self,

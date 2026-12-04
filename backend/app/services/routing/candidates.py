@@ -311,10 +311,10 @@ class CandidateDiscoveryService:
                 if policy.maximum_cost_per_request == 0:
                     if not is_free_model_allowed(pm.provider, pm.provider_model_id):
                         reasons.append("Model is not on the free-only allowlist.")
-                    if any(price is not None and price != 0 for price in (
+                    if any(price is None or price != 0 for price in (
                         pm.input_price_per_million, pm.output_price_per_million
                     )):
-                        reasons.append("Free-only policy excludes models reporting nonzero token prices.")
+                        reasons.append("Free-only policy excludes unknown or nonzero token prices.")
                 if (
                     pm.input_price_per_million is not None
                     and pm.output_price_per_million is not None

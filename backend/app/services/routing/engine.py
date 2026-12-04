@@ -13,6 +13,7 @@ from app.core.gateway_errors import (
     openai_model_not_found_error,
 )
 from app.core.redis_cache import get_cached_json, set_cached_json
+from app.core.timing import get_current_timing_context
 from app.models.routing_decision_log import RoutingDecisionLog
 from app.models.routing_policy import VirtualKeyRoutingPolicy
 from app.models.user import User
@@ -123,7 +124,17 @@ class RoutingEngine:
             f"{int(ctx.requires_tools)}:{int(ctx.requires_vision)}:"
             f"{int(ctx.requires_streaming)}:{int(ctx.requires_structured_output)}"
         )
-        cached = await get_cached_json(cache_key)
+        timing = get_current_timing_context()
+        # Cached rankings from older policies or pricing snapshots cannot be
+        # trusted for a free-only key. Re-evaluate its hard constraints.
+        free_only = getattr(ctx.policy, "maximum_cost_per_request", None) == 0
+        if free_only:
+            cached = None
+        elif timing is not None:
+            async with timing.measure("routing_cache"):
+                cached = await get_cached_json(cache_key)
+        else:
+            cached = await get_cached_json(cache_key)
         if isinstance(cached, list):
             try:
                 from app.services.routing.candidates import Candidate
@@ -187,13 +198,23 @@ class RoutingEngine:
             except Exception:
                 pass
 
-        discovery = await self.discovery_service.discover_candidates(db, ctx)
+        if timing is not None:
+            async with timing.measure("candidate_discovery"):
+                discovery = await self.discovery_service.discover_candidates(db, ctx)
+        else:
+            discovery = await self.discovery_service.discover_candidates(db, ctx)
         if not discovery.eligible:
             return []
 
-        metrics_map = await self.metrics_service.get_metrics_for_candidates(
-            db, ctx.user.id
-        )
+        if timing is not None:
+            async with timing.measure("routing_metrics"):
+                metrics_map = await self.metrics_service.get_metrics_for_candidates(
+                    db, ctx.user.id
+                )
+        else:
+            metrics_map = await self.metrics_service.get_metrics_for_candidates(
+                db, ctx.user.id
+            )
 
         policy = ctx.policy
         if policy is None:
@@ -209,7 +230,15 @@ class RoutingEngine:
             alias_override=ctx.alias if not ctx.is_explicit else None,
         )
 
-        ranked = self.scorer.rank_candidates(discovery.eligible, metrics_map, weights)
+        if timing is not None:
+            async with timing.measure("model_ranking"):
+                ranked = self.scorer.rank_candidates(
+                    discovery.eligible, metrics_map, weights
+                )
+        else:
+            ranked = self.scorer.rank_candidates(
+                discovery.eligible, metrics_map, weights
+            )
         try:
             serialized = [
                 {
@@ -252,7 +281,8 @@ class RoutingEngine:
                 }
                 for sc in ranked
             ]
-            await set_cached_json(cache_key, serialized, ttl_seconds=15)
+            if not free_only:
+                await set_cached_json(cache_key, serialized, ttl_seconds=15)
         except Exception:
             pass
         return ranked

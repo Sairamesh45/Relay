@@ -8,14 +8,19 @@ and resets failure counters upon successful execution.
 from __future__ import annotations
 
 import enum
+import logging
+import math
 import random
 import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.session import get_redis
 from app.models.reliability import CredentialHealth, HealthStatus
 from app.services.reliability.error_classifier import ClassifiedError, ErrorCategory
+
+logger = logging.getLogger(__name__)
 
 
 class CooldownScope(enum.StrEnum):
@@ -59,8 +64,7 @@ class CooldownManager:
 
         if retry_after is not None and retry_after > 0:
             # Respect upstream provider reset duration
-            delay = float(retry_after)
-            return min(delay, max_cd)
+            return float(retry_after)
 
         # Exponential backoff based on consecutive failures
         exp = max(0, consecutive_failures - 1)
@@ -120,6 +124,10 @@ class CooldownManager:
         if scope == CooldownScope.MODEL and model_id:
             # Record narrow model cooldown
             self._model_cooldowns[(health.credential_id, model_id)] = expiry
+            await self._set_redis_cooldown(
+                f"relay:cooldown:model:{health.credential_id}:{model_id}",
+                duration,
+            )
         else:
             # Record credential-wide cooldown
             health.cooldown_until = expiry
@@ -135,8 +143,107 @@ class CooldownManager:
                     else HealthStatus.COOLING_DOWN
                 )
             await db.flush()
+            await self._set_redis_cooldown(
+                f"relay:cooldown:cred:{health.credential_id}",
+                duration,
+            )
 
         return expiry, scope
+
+    @staticmethod
+    async def _set_redis_cooldown(key: str, duration_seconds: float) -> None:
+        """Persist cooldown marker in Redis without letting a shorter cooldown overwrite a longer one."""
+        ttl = max(1, int(math.ceil(duration_seconds)))
+        new_expiry = datetime.now(UTC).timestamp() + duration_seconds
+        lua = """
+        local cur = tonumber(redis.call('GET', KEYS[1]))
+        local nxt = tonumber(ARGV[1])
+        local ttl = tonumber(ARGV[2])
+        if not cur or nxt > cur then
+            redis.call('SET', KEYS[1], tostring(nxt), 'EX', ttl)
+            return 1
+        end
+        return 0
+        """
+        try:
+            redis = await get_redis()
+            if redis is not None:
+                await redis.eval(lua, 1, key, str(new_expiry), str(ttl))
+        except Exception as exc:
+            logger.debug("Redis cooldown set failed for %s: %s", key, exc)
+
+    async def get_active_cooldowns_batch(
+        self,
+        candidates: list[tuple[uuid.UUID, str | None]],
+    ) -> dict[tuple[uuid.UUID, str | None], bool]:
+        """Batch-check shared Redis cooldowns for all candidate (credential_id, model_id) pairs."""
+        if not candidates:
+            return {}
+        unique_pairs = list(dict.fromkeys(candidates))
+        cred_ids = list(dict.fromkeys(cid for cid, _ in unique_pairs))
+        cred_keys = [f"relay:cooldown:cred:{cid}" for cid in cred_ids]
+        model_pairs = [(cid, mid) for cid, mid in unique_pairs if mid]
+        model_keys = [
+            f"relay:cooldown:model:{cid}:{mid}" for cid, mid in model_pairs
+        ]
+
+        active_creds: set[uuid.UUID] = set()
+        active_models: set[tuple[uuid.UUID, str]] = set()
+        try:
+            redis = await get_redis()
+            if redis is not None:
+                all_keys = cred_keys + model_keys
+                values = await redis.mget(all_keys)
+                for idx, cid in enumerate(cred_ids):
+                    if values[idx] is not None:
+                        active_creds.add(cid)
+                offset = len(cred_keys)
+                for idx, pair in enumerate(model_pairs):
+                    if values[offset + idx] is not None:
+                        active_models.add(pair)
+        except Exception as exc:
+            logger.debug("Redis batch cooldown check failed (failing open): %s", exc)
+
+        result: dict[tuple[uuid.UUID, str | None], bool] = {}
+        for cid, mid in unique_pairs:
+            is_cool = (cid in active_creds) or (
+                bool(mid) and (cid, mid) in active_models
+            )
+            result[(cid, mid)] = is_cool
+        return result
+
+    async def clear_shared_cooldown(
+        self,
+        credential_id: uuid.UUID,
+        model_id: str | None = None,
+        *,
+        if_started_before: float | None = None,
+    ) -> None:
+        """Clear shared Redis cooldown keys upon recovery (fenced against newer cooldowns)."""
+        keys = [f"relay:cooldown:cred:{credential_id}"]
+        if model_id:
+            keys.append(f"relay:cooldown:model:{credential_id}:{model_id}")
+        try:
+            redis = await get_redis()
+            if redis is None:
+                return
+            if if_started_before is None:
+                await redis.delete(*keys)
+                return
+            # Only delete if no cooldown was set after the request started
+            lua = """
+            local threshold = tonumber(ARGV[1])
+            for i, k in ipairs(KEYS) do
+                local cur = tonumber(redis.call('GET', k))
+                if cur and cur <= threshold then
+                    redis.call('DEL', k)
+                end
+            end
+            return 1
+            """
+            await redis.eval(lua, len(keys), *keys, str(if_started_before))
+        except Exception as exc:
+            logger.debug("Redis cooldown clear failed: %s", exc)
 
     def is_cooling_down(
         self,

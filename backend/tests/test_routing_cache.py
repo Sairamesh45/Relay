@@ -179,3 +179,62 @@ async def test_routing_cache_malformed_payload_falls_back_to_db():
         res = await engine.get_ranked_candidates(mock_db, ctx)
         assert len(res) == 1
         assert engine.discovery_service.discover_candidates.call_count == 1
+
+
+def test_health_aware_ranking_penalizes_unreliable_fast_model():
+    """Task 2: fast but unreliable model must not outrank healthy model under speed or balanced presets."""
+    from app.services.routing.metrics import CandidateMetrics
+    from app.services.routing.scoring import ModelScorer
+
+    scorer = ModelScorer()
+    fast_unreliable = _make_scored_candidate().candidate
+    fast_unreliable.provider = "openrouter"
+    fast_unreliable.provider_model_id = "gemma-4"
+
+    healthy = _make_scored_candidate().candidate
+    healthy.provider = "groq"
+    healthy.provider_model_id = "gpt-oss-20b"
+
+    unmeasured = _make_scored_candidate().candidate
+    unmeasured.provider = "gemini"
+    unmeasured.provider_model_id = "gemini-3.8-flash"
+
+    metrics_map = {
+        ("openrouter", "gemma-4", fast_unreliable.credential_id): CandidateMetrics(
+            sample_count=10, avg_latency_ms=200.0, non_streaming_avg_latency_ms=200.0,
+            success_rate=0.2, data_confidence="high",
+        ),
+        ("groq", "gpt-oss-20b", healthy.credential_id): CandidateMetrics(
+            sample_count=10, avg_latency_ms=600.0, non_streaming_avg_latency_ms=600.0,
+            success_rate=1.0, data_confidence="high",
+        ),
+    }
+
+    for preset in ("balanced", "speed_first"):
+        weights = scorer.resolve_effective_weights(
+            routing_mode="preset", routing_preset=preset,
+            quality_weight=0.25, speed_weight=0.25, availability_weight=0.25, cost_weight=0.25,
+        )
+        ranked = scorer.rank_candidates([fast_unreliable, healthy, unmeasured], metrics_map, weights)
+        assert ranked[0].candidate.provider == "groq"
+        assert ranked[-1].candidate.provider == "openrouter"
+        # Unmeasured model receives neutral 0.50 speed and 0.75 availability
+        unm = next(r for r in ranked if r.candidate.provider == "gemini")
+        assert unm.score_breakdown.speed_score == pytest.approx(0.50)
+        assert unm.score_breakdown.availability_score == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+async def test_free_only_never_uses_cached_candidates():
+    engine = RoutingEngine()
+    ctx = _make_ctx(model="auto")
+    ctx.policy.maximum_cost_per_request = Decimal("0")
+    engine.discovery_service = MagicMock(
+        discover_candidates=AsyncMock(
+            return_value=CandidateDiscoveryResult(eligible=[], excluded={})
+        )
+    )
+    with patch("app.services.routing.engine.get_cached_json", new=AsyncMock()) as get_cache:
+        assert await engine.get_ranked_candidates(AsyncMock(), ctx) == []
+        get_cache.assert_not_awaited()
+    engine.discovery_service.discover_candidates.assert_awaited_once()

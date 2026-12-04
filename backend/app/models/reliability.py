@@ -453,6 +453,10 @@ class CircuitBreakerState(Base):
         default=0,
         nullable=False,
     )
+    generation: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), default=uuid.uuid4,
+        server_default=sa.text("gen_random_uuid()"), nullable=False,
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -526,6 +530,20 @@ class CircuitBreakerState(Base):
             f"<CircuitBreakerState scope={self.scope_type}:{self.scope_id} "
             f"state={self.state} failures={self.failure_count}>"
         )
+
+
+class CircuitProbeLease(Base):
+    """A bounded, individually fenced half-open recovery probe."""
+
+    __tablename__ = "circuit_probe_leases"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    circuit_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("circuit_breaker_states.id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    generation: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class ReliabilityEvent(Base):

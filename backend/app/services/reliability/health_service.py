@@ -70,11 +70,26 @@ class HealthService:
         res = await db.execute(stmt)
         return res.scalars().first()
 
+    async def get_health_map(
+        self, db: AsyncSession, credential_ids: list[uuid.UUID]
+    ) -> dict[uuid.UUID, CredentialHealth]:
+        """Return health states for a candidate set in one database round trip."""
+        unique_ids = list(set(credential_ids))
+        if not unique_ids:
+            return {}
+        stmt = select(CredentialHealth).where(
+            CredentialHealth.credential_id.in_(unique_ids)
+        )
+        result = await db.execute(stmt)
+        return {health.credential_id: health for health in result.scalars().all()}
+
     async def record_success(
         self,
         db: AsyncSession,
         credential_id: uuid.UUID,
         model_id: str | None = None,
+        *,
+        request_started_at: datetime | None = None,
     ) -> CredentialHealth:
         """Record successful request execution for a credential.
 
@@ -92,6 +107,14 @@ class HealthService:
         ):
             return health
 
+        # Fence against stale successes when a newer failure occurred after this request started
+        if (
+            request_started_at is not None
+            and health.last_failure_at is not None
+            and health.last_failure_at > request_started_at
+        ):
+            return health
+
         now = datetime.now(UTC)
         health.consecutive_failures = 0
         health.last_success_at = now
@@ -103,6 +126,16 @@ class HealthService:
             self.cooldown_manager.clear_model_cooldown(credential_id, model_id)
         else:
             self.cooldown_manager.clear_all_model_cooldowns(credential_id)
+        if hasattr(self.cooldown_manager, "clear_shared_cooldown"):
+            await self.cooldown_manager.clear_shared_cooldown(
+                credential_id,
+                model_id,
+                if_started_before=(
+                    request_started_at.timestamp()
+                    if request_started_at is not None
+                    else None
+                ),
+            )
 
         await db.flush()
         return health

@@ -45,7 +45,9 @@ class RoutingMetricsService:
                 GatewayRequestLog.provider_credential_id,
                 GatewayRequestLog.streaming,
                 func.count().label("req_count"),
-                func.avg(GatewayRequestLog.latency_ms).label("avg_lat"),
+                func.avg(GatewayRequestLog.latency_ms)
+                .filter(GatewayRequestLog.status == "success")
+                .label("avg_lat"),
                 func.count()
                 .filter(GatewayRequestLog.status == "success")
                 .label("success_count"),

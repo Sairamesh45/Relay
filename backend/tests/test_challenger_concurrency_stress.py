@@ -358,7 +358,9 @@ class TestRateLimiterDatabaseConcurrency:
     """Stress tests RateLimiterService against PostgreSQL with concurrent sessions on new keys."""
 
     @pytest.mark.asyncio
-    async def test_concurrent_new_key_burst_zero_race_conditions(self) -> None:
+    async def test_concurrent_new_key_burst_zero_race_conditions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """25 concurrent sessions calling check_rate_limit on a new key:
 
         - 0 duplicate key / unique constraint exceptions.
@@ -366,6 +368,10 @@ class TestRateLimiterDatabaseConcurrency:
         """
         factory = get_session_factory()
         rate_limiter = RateLimiterService(default_rpm=10)
+        # Exercise the database fallback explicitly even when the isolated
+        # Redis service is running; this test verifies the persisted bucket.
+        monkeypatch.setattr("app.services.rate_limiter.settings.RATE_LIMIT_REDIS_REQUIRED", False)
+        rate_limiter._redis_retry_at = float("inf")
 
         # 1. Create a transient User and VirtualAPIKey
         test_user_id = uuid.uuid4()

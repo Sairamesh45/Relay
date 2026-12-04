@@ -59,6 +59,9 @@ def setup_logging(log_level: str | None = None) -> None:
     # Reduce log noise from third-party libraries
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
     logging.getLogger("asyncio").setLevel(logging.WARNING)
+    if get_settings().APP_ENV.lower() == "production":
+        # Do not emit SQL statements when root logging is configured at INFO.
+        logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 
 
 logger = logging.getLogger("unified_ai_gateway")

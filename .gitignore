@@ -23,6 +23,7 @@ wheels/
 
 # Virtual Environments
 .env
+.env.relay-test
 .venv
 env/
 venv/
