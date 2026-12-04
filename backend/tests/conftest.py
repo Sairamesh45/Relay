@@ -1,12 +1,26 @@
+import os
 from collections.abc import AsyncGenerator
+from urllib.parse import urlsplit
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
-from app.db.session import close_db_engine, get_session_factory
-from app.main import app
+# Check explicit process settings before importing the application, which loads
+# the repository .env and constructs singleton clients at import time.
+for variable in ("DATABASE_URL", "REDIS_URL"):
+    value = os.environ.get(variable, "")
+    parsed = urlsplit(value)
+    if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise RuntimeError(
+            f"Tests require an explicit {variable} pointing to isolated loopback infrastructure."
+        )
+    if variable == "DATABASE_URL" and "test" not in parsed.path.lower():
+        raise RuntimeError("The isolated test database name must contain 'test'.")
+
+from app.core.config import get_settings  # noqa: E402
+from app.db.session import close_db_engine, get_session_factory  # noqa: E402
+from app.main import app  # noqa: E402
 
 settings = get_settings()
 
