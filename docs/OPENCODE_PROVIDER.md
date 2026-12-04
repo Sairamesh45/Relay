@@ -18,7 +18,7 @@ Relay integrates **OpenCode Zen** (`opencode`) as a native upstream inference pr
 
 ## Free vs. Paid / OpenCode Go Restrictions
 
-- Free-tier models (e.g. `big-pickle`, `deepseek-v4.1-flash-free`, `iceman-free`) are marked `is_free: true` and included in Relay's **Free models only** virtual key policy.
+- The 10 free-tier models registered in Relay's `opencode` free-only allowlist (`big-pickle`, `deepseek-v4.1-flash-free`, `flint-40b-free`, `hy4-flash-free`, `iceman-free`, `mimo-v2.6-flash-free`, `nemotron-3.5-lightning-free`, `nemotron-3.5-super-vl-free`, `seaglass-alpha-free`, `tidepool-alpha-free`) are eligible for **Free models only** virtual keys when available and using `chat-completions`. Paid variants (such as `deepseek-v4.1-flash`) are excluded.
 - Note: OpenCode Zen enforces `FreeUsageLimitError` (HTTP 429) on free models when used outside the OpenCode client or past the free limit; paid/OpenCode Go accounts are required for higher/paid usage.
 
 ## Example Requests

@@ -7,6 +7,7 @@ from app.providers.adapters.opencode import OpenCodeProvider
 from app.providers.exceptions import InvalidCredentialsError, RateLimitError
 from app.providers.manager import ProviderManager
 from app.schemas.chat import ChatCompletionRequest, ChatMessage
+from app.services.routing.free_models import FREE_MODEL_IDS, is_free_model_allowed
 
 
 def test_opencode_provider_registration_and_aliases():
@@ -184,3 +185,31 @@ async def test_opencode_429_free_usage_limit_error_mapped():
             await adapter.create_chat_completion("oc_sk_secret_key", req, "big-pickle")
         assert exc_info.value.status_code == 429
         assert "oc_sk_secret_key" not in str(exc_info.value)
+
+
+def test_opencode_free_models_registry_exact_matching():
+    expected_free = {
+        "big-pickle",
+        "deepseek-v4.1-flash-free",
+        "flint-40b-free",
+        "hy4-flash-free",
+        "iceman-free",
+        "mimo-v2.6-flash-free",
+        "nemotron-3.5-lightning-free",
+        "nemotron-3.5-super-vl-free",
+        "seaglass-alpha-free",
+        "tidepool-alpha-free",
+    }
+    assert FREE_MODEL_IDS["opencode"] == expected_free
+    for model_id in expected_free:
+        assert is_free_model_allowed("opencode", model_id) is True
+
+    # Paid variants and arbitrary -free names must not be classified as free
+    assert is_free_model_allowed("opencode", "deepseek-v4.1-flash") is False
+    assert is_free_model_allowed("opencode", "deepseek-v4-pro") is False
+    assert is_free_model_allowed("opencode", "arbitrary-model-free") is False
+
+    # Existing providers remain unaffected
+    assert is_free_model_allowed("groq", "llama-3.1-8b-instant") is True
+    assert is_free_model_allowed("gemini", "gemini-3.8-flash") is True
+    assert is_free_model_allowed("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free") is True
