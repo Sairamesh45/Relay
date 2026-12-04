@@ -113,6 +113,9 @@ class ModelNormalizer:
                 return base_id
             return f"openrouter/{base_id}"
 
+        elif provider_key == "opencode":
+            return f"opencode/{clean_id.lower()}"
+
         elif provider_key == "groq":
             clean_id_lower = clean_id.lower()
             if "/" in clean_id_lower:

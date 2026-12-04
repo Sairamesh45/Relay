@@ -5,6 +5,7 @@ import httpx
 from app.core.config import get_settings
 from app.providers.adapters.gemini import GeminiProvider
 from app.providers.adapters.groq import GroqProvider
+from app.providers.adapters.opencode import OpenCodeProvider
 from app.providers.adapters.openrouter import OpenRouterProvider
 from app.providers.base import BaseProvider
 from app.providers.exceptions import ProviderConfigurationError
@@ -14,6 +15,8 @@ PROVIDER_ALIASES: dict[str, str] = {
     "google": "gemini",
     "google-gemini": "gemini",
     "google_gemini": "gemini",
+    "opencode-zen": "opencode",
+    "opencode_zen": "opencode",
 }
 
 
@@ -48,6 +51,7 @@ class ProviderManager:
         """Register the built-in initial Phase 2 provider adapters."""
         self.register_provider(GeminiProvider(http_client=self._http_client))
         self.register_provider(GroqProvider(http_client=self._http_client))
+        self.register_provider(OpenCodeProvider(http_client=self._http_client))
         self.register_provider(OpenRouterProvider(http_client=self._http_client))
 
     async def close(self) -> None:

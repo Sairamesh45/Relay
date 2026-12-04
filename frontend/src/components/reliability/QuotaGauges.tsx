@@ -35,6 +35,7 @@ export const QuotaGauges: React.FC<QuotaGaugesProps> = ({ initialQuotas }) => {
             groq: 'Groq',
             cerebras: 'Cerebras',
             openrouter: 'OpenRouter',
+            opencode: 'OpenCode',
           };
 
           const mapped: QuotaEntry[] = res.items.map((q: any) => {

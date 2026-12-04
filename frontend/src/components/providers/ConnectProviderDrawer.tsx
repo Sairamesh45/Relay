@@ -13,6 +13,7 @@ const SUPPORTED_PROVIDERS = [
   { id: 'google', name: 'Google Gemini' },
   { id: 'groq', name: 'Groq' },
   { id: 'openrouter', name: 'OpenRouter' },
+  { id: 'opencode', name: 'OpenCode' },
 ] as const;
 
 export const ConnectProviderDrawer: React.FC<ConnectProviderDrawerProps> = ({
@@ -111,7 +112,19 @@ export const ConnectProviderDrawer: React.FC<ConnectProviderDrawerProps> = ({
           </div>
 
           <div>
-            <label className="block text-[13px] text-mute mb-[6px]">API key</label>
+            <div className="flex items-center justify-between mb-[6px]">
+              <label className="block text-[13px] text-mute">API key</label>
+              {provider === 'opencode' && (
+                <a
+                  href="https://opencode.ai/auth"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[12px] text-violet hover:underline"
+                >
+                  Get OpenCode key →
+                </a>
+              )}
+            </div>
             <input
               type="password"
               placeholder="Paste your key"

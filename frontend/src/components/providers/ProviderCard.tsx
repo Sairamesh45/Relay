@@ -4,7 +4,7 @@ import { GlassCard, Pill, DonutRing, Sparkline, Button } from '@/components/ui';
 export interface ProviderData {
   id: string;
   name: string;
-  providerKey: 'google' | 'groq' | 'openrouter';
+  providerKey: 'google' | 'groq' | 'openrouter' | 'opencode';
   isHealthy: boolean;
   modelCount: number;
   medianLatency: string;
