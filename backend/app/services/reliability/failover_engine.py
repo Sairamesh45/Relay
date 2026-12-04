@@ -404,6 +404,20 @@ class FailoverExecutionEngine:
         except Exception:
             health_by_credential = {}
 
+        try:
+            shared_cooldowns = (
+                await self.cooldown_manager.get_active_cooldowns_batch(
+                    [
+                        (c.credential_id, c.provider_model_id)
+                        for c, _ in candidate_pipeline
+                    ]
+                )
+                if hasattr(self.cooldown_manager, "get_active_cooldowns_batch")
+                else {}
+            )
+        except Exception:
+            shared_cooldowns = {}
+
         all_circuits_open = True
         attempt_number = 0
         last_classified_error: ClassifiedError | None = None
@@ -429,7 +443,9 @@ class FailoverExecutionEngine:
             # 3. Check Health, Cooldown, and Circuit Breaker
             health = health_by_credential.get(cand.credential_id)
 
-            if not self.health_service.is_candidate_eligible(
+            if shared_cooldowns.get(
+                (cand.credential_id, cand.provider_model_id)
+            ) or not self.health_service.is_candidate_eligible(
                 health, cand.provider_model_id
             ):
                 record = AttemptRecord(
@@ -943,6 +959,20 @@ class FailoverExecutionEngine:
         except Exception:
             health_by_credential = {}
 
+        try:
+            shared_cooldowns = (
+                await self.cooldown_manager.get_active_cooldowns_batch(
+                    [
+                        (c.credential_id, c.provider_model_id)
+                        for c, _ in candidate_pipeline
+                    ]
+                )
+                if hasattr(self.cooldown_manager, "get_active_cooldowns_batch")
+                else {}
+            )
+        except Exception:
+            shared_cooldowns = {}
+
         all_circuits_open = True
         attempt_number = 0
         first_chunk_yielded = False
@@ -966,7 +996,9 @@ class FailoverExecutionEngine:
             # Check health, cooldown, and circuit breaker
             health = health_by_credential.get(cand.credential_id)
 
-            if not self.health_service.is_candidate_eligible(
+            if shared_cooldowns.get(
+                (cand.credential_id, cand.provider_model_id)
+            ) or not self.health_service.is_candidate_eligible(
                 health, cand.provider_model_id
             ):
                 continue

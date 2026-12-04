@@ -116,6 +116,8 @@ class HealthService:
             self.cooldown_manager.clear_model_cooldown(credential_id, model_id)
         else:
             self.cooldown_manager.clear_all_model_cooldowns(credential_id)
+        if hasattr(self.cooldown_manager, "clear_shared_cooldown"):
+            await self.cooldown_manager.clear_shared_cooldown(credential_id, model_id)
 
         await db.flush()
         return health
