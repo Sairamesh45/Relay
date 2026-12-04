@@ -19,6 +19,13 @@ from app.services.reliability.event_recorder import (
     EventRecorder,
     get_event_recorder,
 )
+from app.services.reliability.probe_leases import (
+    ProbeReservation,
+    complete_probe,
+    record_closed_completion,
+    release_probes,
+    reserve_probes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -493,6 +500,83 @@ class CircuitBreakerEngine:
                 credential_id=cred_uuid,
                 model_id=model_id,
             )
+
+    def _candidate_scopes(
+        self,
+        provider: str,
+        credential_id: uuid.UUID | str | None = None,
+        model_id: str | None = None,
+    ) -> list[tuple[str, str]]:
+        scopes: list[tuple[str, str]] = []
+        if model_id:
+            scopes.append(("model", f"{provider}:{model_id}"))
+        if credential_id:
+            scopes.append(("credential", str(credential_id)))
+        if provider:
+            scopes.append(("provider", provider.lower().strip()))
+        return scopes
+
+    async def reserve_candidate_lease(
+        self,
+        db: AsyncSession | None,
+        provider: str,
+        credential_id: uuid.UUID | str | None = None,
+        model_id: str | None = None,
+        *,
+        lease_seconds: float = 60.0,
+    ) -> ProbeReservation | None:
+        """Atomically admit a candidate using PostgreSQL probe leases."""
+        scopes = self._candidate_scopes(provider, credential_id, model_id)
+        if db is None:
+            # In-memory fallback for unit tests without a DB session
+            allowed = await self.reserve_candidate_probe(
+                None, provider, credential_id, model_id
+            )
+            return ProbeReservation({}, {}) if allowed else None
+        return await reserve_probes(
+            db,
+            scopes,
+            open_seconds=self.open_duration_seconds,
+            lease_seconds=lease_seconds,
+            limit=self.probe_concurrency_limit,
+        )
+
+    async def complete_candidate_lease(
+        self,
+        db: AsyncSession | None,
+        reservation: ProbeReservation,
+        *,
+        succeeded: bool,
+        is_provider_wide: bool = False,
+    ) -> None:
+        """Complete an admitted probe lease or generation-fenced CLOSED request."""
+        if db is None:
+            return
+        await complete_probe(
+            db,
+            reservation,
+            succeeded=succeeded,
+            success_threshold=self.half_open_success_threshold,
+            failure_threshold=self.failure_threshold,
+        )
+        await record_closed_completion(
+            db,
+            reservation,
+            succeeded=succeeded,
+            failure_threshold=self.failure_threshold,
+            observation_window_seconds=self.observation_window_seconds,
+            is_provider_wide=is_provider_wide,
+        )
+
+    async def release_candidate_lease(
+        self,
+        db: AsyncSession | None,
+        reservation: ProbeReservation,
+    ) -> None:
+        """Release any held probe leases on cancellation or unexpected error."""
+        if db is None or not reservation.leases:
+            return
+        await release_probes(db, reservation)
 
     async def release_candidate_probe(
         self,
