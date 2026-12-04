@@ -1,4 +1,5 @@
 import os
+import socket
 from collections.abc import AsyncGenerator
 from urllib.parse import urlsplit
 
@@ -23,6 +24,30 @@ from app.db.session import close_db_engine, get_session_factory  # noqa: E402
 from app.main import app  # noqa: E402
 
 settings = get_settings()
+
+
+@pytest.fixture(autouse=True)
+def block_external_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent unmocked provider requests and non-local database connections."""
+    original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
+
+    def check_address(address: object) -> None:
+        if not isinstance(address, tuple) or address[0] not in (
+            "127.0.0.1", "::1", "localhost"
+        ):
+            raise RuntimeError("External network access is forbidden during tests")
+
+    def safe_connect(sock: socket.socket, address: object) -> None:
+        check_address(address)
+        return original_connect(sock, address)
+
+    def safe_connect_ex(sock: socket.socket, address: object) -> int:
+        check_address(address)
+        return original_connect_ex(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", safe_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", safe_connect_ex)
 
 
 @pytest.fixture(autouse=True)
